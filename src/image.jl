@@ -441,6 +441,8 @@ function new_object_global!(img::Image, @nospecialize(x))
         return fields_object_global!(img, x, method_object_type!(ts), METHOD_FIELDS)
     elseif T === Core.MethodInstance
         return fields_object_global!(img, x, method_instance_type!(ts), METHOD_INSTANCE_FIELDS)
+    elseif T === Core.CodeInstance
+        return code_instance_global!(img, x)
     elseif any(R -> T === R, OPAQUE_RUNTIME_TYPES)
         # an object the program holds but does not read (a CodeInstance kept in a build
         # record): the header only, so that `===` and `typeof` work; a field read of it is
@@ -1069,6 +1071,20 @@ function fields_object_global!(img::Image, @nospecialize(x), st, fields)
     push!(init, Inst(:struct_new, st))
     g = add_global!(img.cgm.mod, global_name(img, x), RefType(st, false), false, init)
     img.globals[x] = g
+    return g
+end
+
+# a CodeInstance: the header and the worlds it is valid in, as of the build (see
+# `code_instance_type!`)
+function code_instance_global!(img::Image, ci::Core.CodeInstance)
+    ts = types(img)
+    st = code_instance_type!(ts)
+    init = Inst[Inst(:i32_const, typeid!(ts, Core.CodeInstance)), header_hash(img, ci),
+                Inst(:i64_const, reinterpret(Int64, UInt64(@atomic ci.min_world))),
+                Inst(:i64_const, reinterpret(Int64, UInt64(@atomic ci.max_world))),
+                Inst(:struct_new, st)]
+    g = add_global!(img.cgm.mod, global_name(img, ci), RefType(st, false), false, init)
+    img.globals[ci] = g
     return g
 end
 
