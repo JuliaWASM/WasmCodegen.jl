@@ -64,6 +64,8 @@ end
 
 function compile_in_world(entries::Vector{Entry}, config::Config, validate::Bool, world::UInt)
     config.host in (:js, :wasi) || throw(ArgumentError("Config: host must be :js or :wasi, got $(repr(config.host))"))
+    config.on_unsupported in (:error, :trap) ||
+        throw(ArgumentError("Config: on_unsupported must be :error or :trap, got $(repr(config.on_unsupported))"))
     check_import_libraries(config)
     check_foreign_functions(config)
     # (and a JavaScript module that may pass bytes to its declared imports exports its memory as
@@ -213,9 +215,6 @@ function emit_module(w::ClosedWorld, mis::Vector{Core.MethodInstance}, entries::
         EXCEPTION_MODES[m] > EXCEPTION_MODES[mode] || break
         mode = m
     end
-    if cgm.config.trim === :safe && !isempty(cgm.diagnostics)
-        throw(UnsupportedConstructs(cgm.diagnostics))
-    end
     t = time_ns()
     finish_module!(cgm)
     progress(config, "finish", t, "the image and the tables over types")
@@ -233,7 +232,18 @@ function emit_module(w::ClosedWorld, mis::Vector{Core.MethodInstance}, entries::
         config.progress && progress(config, "optimize", t, length(bytes), " bytes after wasm-opt ",
                                     join(config.optimize.exec, ' '))
     end
+    config.on_unsupported === :trap && warn_unsupported_traps(cgm)
     return Compilation(bytes, w, cgm)
+end
+
+function warn_unsupported_traps(cgm::CGModule)
+    diagnostics = copy(cgm.diagnostics)
+    for errors in values(cgm.image.suppressed)
+        append!(diagnostics, errors)
+    end
+    isempty(diagnostics) && return
+    @warn "WasmCodegen emitted traps for unsupported constructs:\n$(sprint(showerror, UnsupportedConstructs(diagnostics)))"
+    return nothing
 end
 
 # with `config.progress`, a line on stderr: the phase, what it did, the time since `t` (`time_ns()`)
@@ -271,6 +281,7 @@ end
 
 # (the image first, then the type maps, which add types: the tables over types after them)
 function finish_module!(cgm::CGModule)
+    check_unsupported!(cgm)
     finish_task_runners!(cgm)
     finish_exports!(cgm)
     finish_gensym_counter!(cgm)
@@ -296,10 +307,17 @@ function finish_module!(cgm::CGModule)
     finish_pointers!(cgm)
     finish_types!(cgm)
     finish_subtype!(cgm)
+    check_unsupported!(cgm)
     finish_host!(cgm)
     length(cgm.types.typelist) == ntypes ||
         error("WasmCodegen: ", length(cgm.types.typelist) - ntypes, " types added after the tables over types (",
               join(cgm.types.typelist[ntypes+1:end], ", "), ")")
+end
+
+function check_unsupported!(cgm::CGModule)
+    cgm.config.trim === :safe && cgm.config.on_unsupported === :error && !isempty(cgm.diagnostics) &&
+        throw(UnsupportedConstructs(cgm.diagnostics))
+    return nothing
 end
 
 """

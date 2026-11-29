@@ -127,10 +127,16 @@ identity-checked chmod require a stronger host interface and are outside this co
 Directory records up to 1 MiB and symbolic-link targets shorter than 1 MiB are supported;
 ambiguous full buffers grow to that bound and then report ENAMETOOLONG.
 
-`compile` throws `UnsupportedConstructs` with the statements it cannot compile and the
-method instances they are in, as juliac's verifier reports what it cannot trim. The module
-it returns is optimized by `wasm-opt -O3` (Binaryen_jll); `Config(optimize=nothing)` gives
-the raw module, for debugging the code generator only.
+By default, `compile` rejects unsupported statements and reports them with their source
+locations and method instances. Keep this strict mode (`Config(on_unsupported = :error)`)
+for normal builds. To investigate a partial build, use `Config(on_unsupported = :trap)`.
+Compilation warns with the source location of each trapped site. Reaching one of those
+sites prints its diagnostic to guest stderr and executes a WebAssembly `unreachable`.
+This option controls code emission. The inference verifier is configured separately with
+`verify`.
+
+The module is optimized by `wasm-opt -O3` (Binaryen_jll). Use
+`Config(optimize = nothing)` to inspect the raw module.
 
 Each example builds a page: `examples/lorenz` solves the Lorenz system with adjustable
 parameters, `examples/mtk` simulates a ModelingToolkit model with sliders,

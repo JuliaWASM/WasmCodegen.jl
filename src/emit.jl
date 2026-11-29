@@ -133,13 +133,13 @@ function emit_or_trap!(cgm::CGModule, info::FuncInfo)
         with_image_owner(() -> emit_function!(cgm, info), cgm.image, info)
     catch err
         err isa Unsupported || rethrow()
-        push!(err.context, info.mi)
-        cgm.config.on_unsupported === :trap || rethrow()
+        add_unsupported_location!(err, info.mi)
+        cgm.config.on_unsupported === :trap || cgm.image.optional_mode || rethrow()
         push!(cgm.diagnostics, info.mi => err)
         empty!(info.func.body)
         empty!(info.func.locals)
         b = Builder(cgm.mod, info.func)
-        unreachable!(b)
+        emit_unsupported_trap!(cgm, b, err)
         finish!(b)
     end
 end
@@ -352,9 +352,6 @@ function emit_block!(fc::FnCtx, block)
         else
             res = emit_stmt_or_trap!(fc, stmt, typ, idx)
             if res !== nothing
-                if res isa CGVal && res.kind !== Bottom && typ !== Union{}
-                    res = convert_result(fc, res, stmt, typ)
-                end
                 fc.ssavals[idx] = res
             end
             if typ === Union{} && !is_unreachable(fc.b)
@@ -480,9 +477,8 @@ function push_origin_index!(fc::FnCtx, o::PtrOrigin, s::CGVal)
     end
 end
 
-# A statement; where it cannot be compiled, a trap, and the error is recorded: with
-# `trim = :safe` the compilation fails at the end with every such error (as juliac's
-# verifier reports them all), with `trim = :unsafe` the trap stays.
+# Record unsupported statements and let other branches and functions compile, so strict
+# mode can report them together and trap mode can keep the rest of the program.
 function emit_stmt_or_trap!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ), idx::Int)
     # (a statement that fails leaves no partial code: its instructions are dropped)
     mark = length(fc.b.func.body)
@@ -492,8 +488,11 @@ function emit_stmt_or_trap!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ), 
     depth = fc.depth
     try
         ms = get(fc.uses.splitfields, idx, nothing)
-        ms === nothing || return emit_split_field!(fc, stmt, typ, ms)
-        return emit_stmt!(fc, stmt, typ)
+        res = ms === nothing ? emit_stmt!(fc, stmt, typ) : emit_split_field!(fc, stmt, typ, ms)
+        if res isa CGVal && res.kind !== Bottom && typ !== Union{}
+            return convert_result(fc, res, stmt, typ)
+        end
+        return res
     catch err
         err isa Unsupported || rethrow()
         resize!(fc.b.func.body, mark)
@@ -502,11 +501,37 @@ function emit_stmt_or_trap!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ), 
         fc.b.inits = inits
         fc.depth = depth
         push!(err.context, string("the statement ", diagnostic_statement(stmt, typ)))
-        push!(err.context, fc.info.mi)
+        add_unsupported_location!(err, fc.info.mi, fc.sci, idx)
         push!(fc.cgm.diagnostics, fc.info.mi => err)
-        unreachable!(fc.b)
+        emit_unsupported_trap!(fc.cgm, fc.b, err)
         return bottom()
     end
+end
+
+function add_unsupported_location!(err::Unsupported, mi::Core.MethodInstance, sci=nothing, idx::Int=0)
+    locations = sci === nothing ? () : IRStructurizer.source_location(sci, idx)
+    found = false
+    for loc in locations
+        loc.line > 0 || continue
+        push!(err.context, string(loc.file, ":", loc.line))
+        found = true
+    end
+    if !found && mi.def isa Method
+        push!(err.context, string(mi.def.file, ":", mi.def.line))
+    end
+    push!(err.context, mi)
+    return err
+end
+
+function emit_unsupported_trap!(cgm::CGModule, b::Builder, err::Unsupported)
+    if cgm.config.on_unsupported === :trap
+        bytes = collect(codeunits(sprint(showerror, err) * "\n"))
+        arr = array_type!(cgm.types, I8)
+        emit!(b, :i32_const, 0); emit!(b, :i32_const, length(bytes))
+        emit!(b, :array_new_data, arr, add_data!(cgm.mod, bytes))
+        call!(b, unsupported_message_func!(cgm, arr))
+    end
+    unreachable!(b)
 end
 
 ## structured control flow

@@ -5,9 +5,9 @@
 
 The configuration of the code generator:
 
-- `on_unsupported`: what happens when a function uses an unsupported construct: `:error`
-  (throw), or `:trap` (the construct compiles to a trap, and is reported in the
-  compilation's diagnostics);
+- `on_unsupported`: `:error` (the recommended default) rejects unsupported constructs;
+  `:trap` warns at build time and emits a trap that prints a diagnostic when reached,
+  including with `trim = :safe`;
 - `verify`: checking the entry points as `juliac --trim=safe` does (`:error`, `:warn`
   (report), `:off`);
 - `trim_patches`: compile with the methods juliac redefines for trimmed programs

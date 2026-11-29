@@ -524,17 +524,12 @@ unsupported construct traps and is not an error of the program (its diagnostics 
 for the case that a program function needs it later).
 """
 function with_optional_config(f, cgm::CGModule)
-    config, ndiag, mode = cgm.config, length(cgm.diagnostics), cgm.image.optional_mode
-    kw = Dict{Symbol,Any}(n => getfield(config, n) for n in fieldnames(Config))
-    kw[:on_unsupported] = :trap
-    kw[:trim] = :unsafe
-    cgm.config = Config(; kw...)
+    ndiag, mode = length(cgm.diagnostics), cgm.image.optional_mode
     cgm.image.optional_mode = true
     try
         return f()
     finally
         cgm.image.optional_mode = mode
-        cgm.config = config
         # kept per function, in case a program function needs it later
         for d in cgm.diagnostics[ndiag+1:end]
             info = get(cgm.funcs, d.first, nothing)

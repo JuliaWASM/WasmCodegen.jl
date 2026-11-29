@@ -43,6 +43,28 @@ the world outside: see `js/julia.mjs` for what each one does.
 host_import!(cgm::CGModule, name::AbstractString, params::Vector{ValType}, results::Vector{ValType}) =
     add_import!(cgm.mod, "julia", name, params, results)
 
+"Write the diagnostic of an unsupported construct to the guest's stderr."
+function unsupported_message_func!(cgm::CGModule, arr::TypeRef)
+    get!(cgm.helpers, :unsupported_message) do
+        write_byte = host_func!(cgm, :write_byte)
+        f = add_func!(cgm.mod, "jl_unsupported_message", ValType[RefType(arr, false)], ValType[])
+        b = Builder(cgm.mod, f)
+        i = add_local!(f, I32)
+        block!(b); loop!(b)
+        emit!(b, :local_get, i); emit!(b, :local_get, 0); emit!(b, :array_len); emit!(b, :i32_ge_u)
+        br_if!(b, 1)
+        emit!(b, :i32_const, 2)
+        emit!(b, :local_get, 0); emit!(b, :local_get, i); emit!(b, :array_get_u, arr)
+        call!(b, write_byte)
+        emit!(b, :local_get, i); emit!(b, :i32_const, 1); emit!(b, :i32_add); emit!(b, :local_set, i)
+        br!(b, 0)
+        end!(b); end!(b)
+        cgm.config.host === :wasi && call!(b, wasi_func!(cgm, :flush_output))
+        finish!(b)
+        f
+    end
+end
+
 "`flush_output`: the end of a write, the output buffered so far written out (WASI)."
 function emit_flush_output!(fc::FnCtx)
     fc.cgm.config.host === :wasi && call!(fc.b, wasi_func!(fc.cgm, :flush_output))
