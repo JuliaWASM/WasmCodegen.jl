@@ -604,7 +604,7 @@ function add_by_type_cases!(cgm::CGModule)
             id in seen && continue
             push!(seen, id)
             (T isa DataType && isconcretetype(T) && applies(world, T)) || continue
-            cases[id] = runtime_function!(cgm, f, (Any, Any, Type{T}))
+            cases[id] = runtime_function!(cgm, f, (Any, Any, exact_type(T)))
             n += 1
         end
     end
@@ -749,7 +749,7 @@ function add_objectid_cases!(cgm::CGModule)
     for (id, T) in enumerate(copy(ts.typelist))
         haskey(cases, id) && continue
         if objectid_case_type(ts, T)
-            cases[id] = runtime_function!(cgm, Runtime.objectid_as, (Any, Type{T}))
+            cases[id] = runtime_function!(cgm, Runtime.objectid_as, (Any, exact_type(T)))
         elseif T === Tuple
             # (a tuple whose concrete type the module does not have: see `tuple_canon_func!`)
             cases[id] = runtime_function!(cgm, Runtime.tuple_objectid, (Any, Val{T}))
@@ -879,7 +879,7 @@ function add_tuple_cases!(cgm::CGModule)
             # (from an object: only of types whose values may be objects)
             kind === :tuple_from && C !== Tuple && !objectid_case_type(ts, C) && continue
             cases[id] = kind === :tuple_canon ?
-                runtime_function!(cgm, Runtime.tuple_as, (S, Type{C})) :
+                runtime_function!(cgm, Runtime.tuple_as, (S, exact_type(C))) :
                 runtime_function!(cgm, Runtime.tuple_from, (Any, Val{C}, Val{S}))
             added += 1
         end
@@ -1074,7 +1074,7 @@ function apply_type_shape(@nospecialize(W), n::Int)
     U.name === Tuple.name &&
         unsupported("apply_type of the tuple type alias ", W, " of parameters not known at compile time ",
                     "(its application may normalize parameters away: `NTuple{0,T}` is `Tuple{}` for every `T`)")
-    U.name === Type.body.name &&
+    is_type_kind(U) &&
         unsupported("apply_type of `Type` of a parameter not known at compile time")
     vars = TypeVar[]
     V = W
@@ -1133,8 +1133,8 @@ function emit_apply_type!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
     end
     # (the types inference says it gives are the module's, as types code names are)
     for S in (typ isa Union ? Base.uniontypes(typ) : Any[typ])
-        S isa DataType && S.name === Type.body.name || continue
-        X = S.parameters[1]
+        is_type_kind(S) || continue
+        X = type_kind_parameter(S)
         X isa DataType && !Base.has_free_typevars(X) && object_global!(cgm.image, X)
     end
     for a in args[2:end]
@@ -1269,8 +1269,7 @@ function emit_new_rt!(fc::FnCtx, T::CGVal, args::Vector{CGVal}, @nospecialize(ty
     Tinf = CC.widenconst(T.typ)
     members = Tinf isa Union ? Base.uniontypes(Tinf) : Any[Tinf]
     # (`Type{<:X}`, `Type{X}`; of `Type`, every type, not supported, as of `DataType`)
-    is_type_bound(S) = (U = Base.unwrap_unionall(S); U isa DataType && U.name === Type.body.name &&
-                        !(Type <: S))
+    is_type_bound(S) = is_type_kind(Base.unwrap_unionall(S)) && !(Type <: S)
     all(is_type_bound, members) ||
         unsupported("`new` of a type that is not known at compile time (of type ", Tinf, ")")
     n = length(args)
@@ -1284,10 +1283,10 @@ function emit_new_rt!(fc::FnCtx, T::CGVal, args::Vector{CGVal}, @nospecialize(ty
     cases = get!(() -> Dict{Int,FuncInfo}(), cgm.helpers, (:new_rt_cases, n))::Dict{Int,FuncInfo}
     # (the types inference says it may be: the module's, their cases the program's code)
     for S in members
-        X = S isa DataType ? S.parameters[1] : nothing
+        X = is_type_kind(S) ? type_kind_parameter(S) : nothing
         if X isa DataType && new_case_type(ts, X, Tinf, n)
             id = typeid!(ts, X)
-            haskey(cases, id) || (cases[id] = runtime_function!(cgm, Runtime.new_as, (Type{X}, ntuple(_ -> Any, n)...)))
+            haskey(cases, id) || (cases[id] = runtime_function!(cgm, Runtime.new_as, (exact_type(X), ntuple(_ -> Any, n)...)))
         end
     end
     get!(() -> runtime_function!(cgm, Runtime.throw_new_not_concrete, (Any,)), cgm.helpers, :new_not_concrete)
@@ -1365,7 +1364,7 @@ function add_new_cases!(cgm::CGModule)
                 kind = new_case_kind(ts, C, Tinf, n)
                 kind === nothing && push!(bad, id)
                 (kind === true && !haskey(cases, id)) || continue
-                cases[id] = runtime_function!(cgm, Runtime.new_as, (Type{C}, ntuple(_ -> Any, n)...))
+                cases[id] = runtime_function!(cgm, Runtime.new_as, (exact_type(C), ntuple(_ -> Any, n)...))
                 added += 1
             end
         end
@@ -1509,7 +1508,7 @@ function add_tuple_elem_cases!(cgm::CGModule)
         # (as `immut_id!`: of its bits, of no padding and no references)
         bits = !Base.datatype_haspadding(T) && Base.datatype_pointerfree(T) &&
                (isprimitivetype(T) || Base.datatype_isbitsegal(T))
-        cases[id] = runtime_function!(cgm, Runtime.tuple_elem_as, (Any, Vector{UInt8}, Int, Type{T}, Val{bits}))
+        cases[id] = runtime_function!(cgm, Runtime.tuple_elem_as, (Any, Vector{UInt8}, Int, exact_type(T), Val{bits}))
     end
     return length(cases) - n
 end

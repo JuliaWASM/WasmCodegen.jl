@@ -297,9 +297,11 @@ function boxed_object_global!(img::Image, @nospecialize(x); raw_pointer::Bool=fa
     end
 end
 
-"The type `X` (in a `Some`) if `T` is `Type{X}`, the type only `X` is an instance of."
+"The sole instance of `T` (in a `Some`), when it is a Julia type object."
 function type_singleton(@nospecialize(T))
-    T isa DataType && T <: Type || return nothing
+    if !(T isa DataType && T <: Type)
+        VERSION >= v"1.14-" && is_type_kind(T) || return nothing
+    end
     v = ghost_value(T)
     return v !== nothing && something(v) isa Type ? v : nothing
 end

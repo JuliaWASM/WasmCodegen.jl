@@ -94,15 +94,31 @@ end
 
 ## ghosts and kinds
 
+# Julia 1.14 gives exact type values their own dispatch kind.
+@static if VERSION >= v"1.14-"
+    is_type_kind(@nospecialize(T)) = Base.isType(T)
+    type_kind_parameter(@nospecialize(T)) = Base.type_parameter(T)
+    exact_type(@nospecialize(T)) = Core.TypeEgal{T}
+else
+    is_type_kind(@nospecialize(T)) = T isa DataType && T.name === Type.body.name
+    type_kind_parameter(@nospecialize(T)) = T.parameters[1]
+    exact_type(@nospecialize(T)) = Type{T}
+end
+
 """
     unique_type_parameter(T) -> Union{Some,Nothing}
 
 The `X` of a `Type{X}` that only `X` is an instance of, or `nothing` (as JuliaCodegen).
 """
 function unique_type_parameter(@nospecialize T)
-    (T isa DataType && T.name === Type.body.name) || return nothing
-    X = T.parameters[1]
-    has_unique_rep(X) || return nothing
+    is_type_kind(T) || return nothing
+    X = type_kind_parameter(T)
+    @static if VERSION >= v"1.14-"
+        Base.isTypeEgal(T) || X === Union{} || return nothing
+        Base.has_free_typevars(T) && return nothing
+    else
+        has_unique_rep(X) || return nothing
+    end
     return Some(X)
 end
 

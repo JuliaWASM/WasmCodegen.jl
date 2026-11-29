@@ -612,6 +612,8 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         return outlined_memoryrefget!(fc, args[1], args[3], typ)
     elseif f === Core.memoryrefset!
         return outlined_memoryrefset!(fc, args[1], args[2], args[4])
+    elseif VERSION >= v"1.14-" && f === Core.memoryrefunset!
+        return emit_memoryrefunset!(fc, args[1], args[3])
     elseif f === Core.memoryref_isassigned
         return outlined_isassigned!(fc, args[1], args[3])
     elseif f === Core.memoryrefoffset
@@ -677,12 +679,12 @@ end
 """
 function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
-    all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts) && !isempty(Ts) ||
+    all(S -> is_type_kind(S) && !(type_kind_parameter(S) isa TypeVar), Ts) && !isempty(Ts) ||
         unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
     r = new_local!(fc, I32)
     emit!(fc.b, :i32_const, 0); emit!(fc.b, :local_set, r)
     for S in Ts
-        C = S.parameters[1]
+        C = type_kind_parameter(S)
         push_val!(fc, emit_egal!(fc, t, const_value(fc, C)))
         if!(fc.b)
         push_val!(fc, emit_isa!(fc, x, C)); emit!(fc.b, :local_set, r)
@@ -1295,7 +1297,7 @@ elem_may_be(@nospecialize(E), @nospecialize(P)) =
 # `Type{X}`. A variable of such a lower bound at more than one element is of one concrete type
 # (the diagonal rule); of another (`Real<:T`), it is not
 leaf_bound(@nospecialize(L)) =
-    L === Union{} || (L isa DataType && (isabstracttype(L) ? L.name === Type.body.name : isconcretetype(L)))
+    L === Union{} || is_type_kind(L) || (L isa DataType && isconcretetype(L))
 
 # whether a value of `T` may be a tuple whose concrete type the module does not have (an object
 # of `Tuple`, see `tuple_canon_func!`), which is tested by its elements: of a type that may

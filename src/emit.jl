@@ -23,12 +23,16 @@ The type of the tuple of varargs of the types `ts`, as native codegen has it
 the only value is of the type of `X` (`Tuple{Type{UInt64}, Float64}`, which no value has, is
 `Tuple{DataType, Float64}`), another that a type may be of is joined with `Type`.
 """
-va_tuple_type(ts) = Tuple{Any[is_uniquerep_Type(T) ? typeof(T.parameters[1]) :
+va_tuple_type(ts) = Tuple{Any[is_uniquerep_Type(T) ? typeof(type_kind_parameter(T)) :
                               ccall(:jl_has_intersect_type_not_kind, Cint, (Any,), T) != 0 ? Union{T,Type} : T
                               for T in ts]...}
 
 # whether `T` is `Type{X}` with `X` its only value (`is_uniquerep_Type` of codegen.cpp)
-is_uniquerep_Type(@nospecialize T) = T isa DataType && T.name === Type.body.name && type_has_unique_rep(T.parameters[1])
+is_uniquerep_Type(@nospecialize T) = @static if VERSION >= v"1.14-"
+    unique_type_parameter(T) !== nothing
+else
+    is_type_kind(T) && type_has_unique_rep(type_kind_parameter(T))
+end
 
 function type_has_unique_rep(@nospecialize t)
     t === Core.TypeofBottom && return false
@@ -1172,6 +1176,8 @@ function emit_expr!(fc::FnCtx, ex::Expr, @nospecialize(typ))
         return const_value(fc, fc.info.mi.sparam_vals[ex.args[1]::Int])
     elseif head === :foreigncall
         return emit_foreigncall!(fc, ex, typ)
+    elseif VERSION >= v"1.14-" && head === :foreignglobal
+        return emit_cglobal!(fc, foreigncall_name(ex.args[1]), typ)
     elseif head === :cfunction
         return emit_cfunction!(fc, ex, typ)
     elseif head in NOOP_HEADS

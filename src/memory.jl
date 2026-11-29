@@ -249,6 +249,21 @@ function emit_memoryrefset!(fc::FnCtx, r::CGVal, v::CGVal, bc)
     return v
 end
 
+function emit_memoryrefunset!(fc::FnCtx, r::CGVal, bc)
+    E = ref_eltype(r.typ)
+    ml = memory_layout(fc.cgm.types, E)
+    check_ref_bounds!(fc, r, ml, bc)
+    # Native pointer-free elements (including inline unions) keep their value.
+    if !zero_defined(E) && ml.elem.kind !== Ghost
+        for k in 0:(ml.boxed ? 0 : ml.stride - 1)
+            push_element_address!(fc, r, ml, k)
+            push_default!(fc, ml.storage)
+            emit!(fc.b, :array_set, ml.array)
+        end
+    end
+    return ghost(Nothing, nothing)
+end
+
 # a leaf of type `t` on the stack, to its widened (i64) storage and back
 function widen_leaf!(fc::FnCtx, t::ValType)
     if t === I32
