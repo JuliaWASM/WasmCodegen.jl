@@ -329,7 +329,7 @@ end
                         ((Number, Number), (Int, Int), (Float64, Float64), (Int, Float64), (Float64, Int),
                          (Any, Number), (Int, Any), (Any, Any), (Int, String), (Integer, Integer), (Number, String))
                     r = CC.findall(Tuple{typeof(T.wait_forever), args...}, table)
-                    n = CC._findall(Tuple{typeof(N.wait_forever), args...}, nothing, w, -1)
+                    n = WasmCodegen.lookup_methods(Tuple{typeof(N.wait_forever), args...}, nothing, w, -1, false)
                     ordered = r !== nothing && all(((i, j),) -> !Base.morespecific(r.matches[j].method, r.matches[i].method),
                                                    [(i, j) for i in eachindex(r.matches) for j in i+1:length(r.matches)])
                     push!(lookups, ordered && n !== nothing && sort(map(tail, r.matches)) == sort(map(tail, n.matches)) &&
