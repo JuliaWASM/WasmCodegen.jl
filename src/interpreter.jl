@@ -93,21 +93,31 @@ struct WasmMethodTable <: CC.MethodTableView
 end
 WasmMethodTable(world::UInt, extensions=()) = WasmMethodTable(world, Runtime.overlay_tables(extensions))
 
+function lookup_methods(@nospecialize(sig::Type), mt::Union{Nothing,Core.MethodTable},
+                        world::UInt, limit::Int, include_ambiguous::Bool)
+    @static if VERSION >= v"1.14-"
+        return CC._findall(sig, mt, world, limit, include_ambiguous)
+    else
+        return CC._findall(sig, mt, world, limit)
+    end
+end
+
 # (`CC.OverlayMethodTable`'s, for a list of tables: the matches of each table but those a
 # match of an earlier table covers, up to the first table whose last match covers `sig`. The
 # patches installed as overlays (`install_trim_patches!`) are looked up as the methods a session
 # defines: in the native table, see `resident_matches`.)
-function CC.findall(@nospecialize(sig::Type), t::WasmMethodTable; limit::Int=-1)
+function CC.findall(@nospecialize(sig::Type), t::WasmMethodTable;
+                    limit::Int=-1, include_ambiguous::Bool=false)
     matches = Any[]
     min_world, max_world = typemin(UInt), typemax(UInt)
     ambig = false
     for mt in Union{Nothing,Core.MethodTable}[t.tables; nothing]
-        result = CC._findall(sig, mt, t.world, limit)
+        result = lookup_methods(sig, mt, t.world, limit, include_ambiguous)
         result === nothing && return nothing
         ms, amb = result.matches, result.ambig
         if resident_at(t.world)
             if mt === nothing
-                ms, amb = resident_matches(sig, ms, amb, t.world)
+                ms, amb = resident_matches(sig, ms, amb, t.world, include_ambiguous)
             else
                 # (the installed ones: in the native table; an ambiguity with them is not this table's)
                 n = length(ms)
@@ -156,13 +166,14 @@ end
 # that replaces none (a function the process lacks natively, a method of another signature),
 # Julia's own lookup of the methods of its function with it: of a table of stand-ins of them
 # (`resident_standins`, of the methods of `world`), each the real method's signature.
-function resident_matches(@nospecialize(sig), natives::Vector{Any}, ambig::Bool, world::UInt)
+function resident_matches(@nospecialize(sig), natives::Vector{Any}, ambig::Bool, world::UInt,
+                          include_ambiguous::Bool)
     swapped(m::Core.MethodMatch) =
         (o = get(RESIDENT_REPLACED, m.method, nothing)) === nothing ? m : overlay_match(sig, o, m.fully_covers)
     any(o -> typeintersect(sig, o.sig) !== Union{}, RESIDENT_ADDED) ||
         return Any[swapped(m::Core.MethodMatch) for m in natives], ambig
     s = resident_standins(world)
-    standins = CC._findall(sig, s.table, s.world, -1)
+    standins = lookup_methods(sig, s.table, s.world, -1, include_ambiguous)
     standins === nothing && return Any[], true
     # (the native methods it has no stand-ins of, of other functions, and the stand-ins' real ones)
     rest = Any[swapped(m::Core.MethodMatch) for m in natives if !haskey(s.mirrored, m.method)]
@@ -192,6 +203,12 @@ function overlay_match(@nospecialize(sig), o::Method, fully_covers::Bool)
 end
 CC.isoverlayed(::WasmMethodTable) = false
 
+const WasmInferenceCache = @static if VERSION >= v"1.14-"
+    CC.InferenceCache
+else
+    Vector{CC.InferenceResult}
+end
+
 """
     WasmInterpreter(; world, extensions=())
 
@@ -201,7 +218,7 @@ methods of `Runtime.WASM_METHODS` and of the tables of the host's extensions `ex
 struct WasmInterpreter <: CC.AbstractInterpreter
     world::UInt
     method_table::CC.CachedMethodTable{WasmMethodTable}
-    inf_cache::Vector{CC.InferenceResult}
+    inf_cache::WasmInferenceCache
     inf_params::CC.InferenceParams
     opt_params::CC.OptimizationParams
     "The uncompressed source of the CodeInstances inferred, for `CC.compile!`."
@@ -216,7 +233,7 @@ function WasmInterpreter(; world::UInt=Base.get_world_counter(), extensions=())
     # that a method only passes on (JuliaSyntax's parser passes its subparsers as
     # `down::Function`): a closed world has no dynamic dispatch to fall back on
     opt_params = CC.OptimizationParams(; compilesig_invokes=false)
-    return WasmInterpreter(world, mt, CC.InferenceResult[], inf_params, opt_params,
+    return WasmInterpreter(world, mt, WasmInferenceCache(), inf_params, opt_params,
                            CodegenSources(WasmCacheOwner(extensions, world)))
 end
 
@@ -317,11 +334,9 @@ function CC.abstract_eval_globalref(interp::WasmInterpreter, g::GlobalRef, saw_l
     return CC.RTEffects(CC.Const(direct), ret.exct, ret.effects, ret.refinements)
 end
 
-function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
-                                arginfo::CC.ArgInfo, si::CC.StmtInfo, sv::CC.InferenceState,
-                                max_methods::Int=CC.get_max_methods(interp, f, sv))
+function fold_known_call(interp::WasmInterpreter, @nospecialize(f), arginfo::CC.ArgInfo)
     folded = fold_target_intrinsic(f, arginfo.argtypes)
-    folded === nothing || return CC.Future{CC.CallMeta}(folded)
+    folded === nothing || return folded
     direct = direct_invokelatest(interp)
     # (the binding `Base.invokelatest` read by `getproperty`/`getglobal` of the module, as Julia
     # 1.13 lowers `Base.invokelatest`: as `abstract_eval_globalref`'s read)
@@ -329,10 +344,30 @@ function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
         m, s = arginfo.argtypes[2], arginfo.argtypes[3]
         if m isa CC.Const && m.val isa Module && s isa CC.Const && s.val isa Symbol &&
                 invokelatest_binding(m.val, s.val, CC.get_inference_world(interp))
-            return CC.Future{CC.CallMeta}(CC.CallMeta(CC.Const(direct), Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo()))
+            return CC.CallMeta(CC.Const(direct), Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo())
         end
     end
-    return @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
-                                          arginfo::CC.ArgInfo, si::CC.StmtInfo,
-                                          sv::CC.InferenceState, max_methods::Int)
+    return nothing
+end
+
+@static if VERSION >= v"1.14-"
+    function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
+                                    arginfo::CC.ArgInfo, si::CC.StmtInfo, vtypes::Union{CC.VarTable,Nothing},
+                                    sv::CC.AbsIntState, max_methods::Int=CC.get_max_methods(interp, f, sv))
+        folded = fold_known_call(interp, f, arginfo)
+        folded === nothing || return CC.Future{CC.CallMeta}(folded)
+        return @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
+                                              arginfo::CC.ArgInfo, si::CC.StmtInfo, vtypes::Union{CC.VarTable,Nothing},
+                                              sv::CC.AbsIntState, max_methods::Int)
+    end
+else
+    function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
+                                    arginfo::CC.ArgInfo, si::CC.StmtInfo, sv::CC.InferenceState,
+                                    max_methods::Int=CC.get_max_methods(interp, f, sv))
+        folded = fold_known_call(interp, f, arginfo)
+        folded === nothing || return CC.Future{CC.CallMeta}(folded)
+        return @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
+                                              arginfo::CC.ArgInfo, si::CC.StmtInfo,
+                                              sv::CC.InferenceState, max_methods::Int)
+    end
 end

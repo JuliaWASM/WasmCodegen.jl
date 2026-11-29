@@ -260,6 +260,14 @@ end
 
 ## the walk
 
+@static if VERSION >= v"1.14-"
+    const GlobalOperand = Union{GlobalRef,Core.BindingPartition}
+    global_ref(p::Core.BindingPartition) = Base.partition_owner(p).globalref
+else
+    const GlobalOperand = GlobalRef
+end
+global_ref(ref::GlobalRef) = ref
+
 """
     operand(fc, x) -> Union{CGVal,MultiVal}
 
@@ -276,10 +284,11 @@ function operand(fc::FnCtx, @nospecialize(x))
         return fc.blockargs[x.id]
     elseif x isa IRStructurizer.Undef
         return undef_val(fc, x.type)
-    elseif x isa GlobalRef
-        c = const_global(fc.cgm.world.world, x.mod, x.name)
+    elseif x isa GlobalOperand
+        ref = global_ref(x)
+        c = const_global(fc.cgm.world.world, ref)
         c === nothing || return const_value(fc, something(c))
-        return nonconst_global(fc, x)
+        return nonconst_global(fc, ref)
     elseif x isa QuoteNode
         return const_value(fc, x.value)
     elseif x isa Expr
@@ -298,13 +307,15 @@ const GLOBAL_BUILTINS = Any[getfield(Core, s) for s in (:getglobal, :setglobal!,
 # an operand of a builtin of globals: a constant module is a ghost
 function builtin_operand(fc::FnCtx, @nospecialize(x))
     m = x isa QuoteNode ? x.value : x
-    if m isa GlobalRef
-        c = const_global(fc.cgm.world.world, m.mod, m.name)
+    if m isa GlobalOperand
+        c = const_global(fc.cgm.world.world, global_ref(m))
         c === nothing || (m = something(c))
     end
     m isa Module && return CGVal(Module, Ghost, LeafVal[], Some{Any}(m))
     return operand(fc, x)
 end
+
+const_global(world::UInt, ref::GlobalRef) = const_global(world, ref.mod, ref.name)
 
 function const_global(world::UInt, m::Module, s::Symbol)
     Base.invoke_in_world(world, isconst, m, s) || return nothing
@@ -585,7 +596,7 @@ function static_type(fc::FnCtx, @nospecialize(x))
         return x.n <= length(fc.info.argtypes) ? fc.info.argtypes[x.n] : nothing
     elseif x isa QuoteNode
         return Core.Typeof(x.value)
-    elseif x isa GlobalRef || x isa Expr || x isa IRStructurizer.Undef
+    elseif x isa GlobalOperand || x isa Expr || x isa IRStructurizer.Undef
         return nothing
     end
     return Core.Typeof(x)
@@ -712,7 +723,7 @@ of them is of a member type. (A set that nothing tests or narrows is left as it 
 function analyze_split_unions!(fc::FnCtx, block)
     world = fc.cgm.world.world
     resolve(@nospecialize(x)) = x isa QuoteNode ? Some{Any}(x.value) :
-        x isa GlobalRef ? const_global(world, x.mod, x.name) :
+        x isa GlobalOperand ? const_global(world, global_ref(x)) :
         x isa Union{Core.SSAValue,Core.Argument,IRStructurizer.BlockArgument,Expr} ? nothing : Some{Any}(x)
     iscall(st, f) = st isa Expr && st.head === :call && resolve(st.args[1]) == Some{Any}(f)
     # the type of an operand: of a constant, its own
@@ -953,8 +964,8 @@ function ptr_base(fc::FnCtx, stmts, world, @nospecialize(v))
         st = get(stmts, v.id, nothing)
         (st isa Expr && st.head === :call && length(st.args) == 3) || break
         f = st.args[1]
-        if f isa GlobalRef
-            c = const_global(world, f.mod, f.name)
+        if f isa GlobalOperand
+            c = const_global(world, global_ref(f))
             f = c === nothing ? nothing : something(c)
         end
         if f === Core.Intrinsics.add_ptr || f === Core.Intrinsics.sub_ptr
@@ -1134,6 +1145,8 @@ function emit_expr!(fc::FnCtx, ex::Expr, @nospecialize(typ))
         return emit_call!(fc, ex, typ)
     elseif head === :invoke
         return emit_invoke!(fc, ex, typ)
+    elseif VERSION >= v"1.14-" && head === :(=) && ex.args[1] isa Core.BindingPartition
+        return set_global_var!(fc, global_ref(ex.args[1]), operand(fc, ex.args[2]))
     elseif head === :invoke_modify
         # `modifyfield!(x, f, op, v, order)` with the method of `op` resolved
         args = Any[operand(fc, a) for a in ex.args[3:end]]
@@ -1196,6 +1209,15 @@ function emit_call!(fc::FnCtx, ex::Expr, @nospecialize(typ))
     # registered, and the arguments, among them the optimizer's code instance of the
     # finalizer (`Core.finalizer(f, o, inline, ci)`), are not values of the module
     fv === Core.finalizer && return ghost(Nothing, nothing)
+    @static if VERSION >= v"1.14-"
+        if fv === Core.getglobal_partition
+            return operand(fc, (ex.args[2]::QuoteNode).value::GlobalRef)
+        elseif fv === Core.isdefinedglobal_partition
+            return isdefined_global!(fc, global_ref((ex.args[2]::QuoteNode).value))
+        elseif fv === Core.setglobal_partition
+            return set_global_var!(fc, global_ref((ex.args[2]::QuoteNode).value), operand(fc, ex.args[3]))
+        end
+    end
     args = Any[any(g -> fv === g, GLOBAL_BUILTINS) ? builtin_operand(fc, a) : operand(fc, a) for a in ex.args[2:end]]
     if fv isa Core.IntrinsicFunction
         return emit_intrinsic!(fc, fv, args, typ)
