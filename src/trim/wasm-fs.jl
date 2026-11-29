@@ -54,24 +54,13 @@ let T = WasmCodegen.Runtime.BaseFS, E = WasmCodegen.Runtime.Errno
             return (path, io)
         end
 
-        # (the mode of the copy from the source's path: the stat of an fd has no permissions
-        # in Wasm; natively the same mode)
-        function sendfile(src::AbstractString, dst::AbstractString)
-            src_file = nothing
-            dst_file = nothing
-            try
-                src_file = open(src, JL_O_RDONLY)
-                dst_file = open(dst, JL_O_CREAT | JL_O_TRUNC | JL_O_WRONLY, filemode(src))
-                bytes = filesize(stat(src_file))
-                sendfile(dst_file, src_file, Int64(0), Int(bytes))
-            finally
-                if src_file !== nothing && isopen(src_file)
-                    close(src_file)
-                end
-                if dst_file !== nothing && isopen(dst_file)
-                    close(dst_file)
-                end
+        @static if VERSION >= v"1.14-"
+            function sendfile(src::AbstractString, dst::AbstractString; force::Bool=true)
+                $(T.sendfile_path)(src, dst, force)
+                return nothing
             end
+        else
+            sendfile(src::AbstractString, dst::AbstractString) = $(T.sendfile_path)(src, dst, true)
         end
         # (without a task: see `Runtime.Walkdir`)
         walkdir(path = pwd(); topdown=true, follow_symlinks=false, onerror=throw) =
