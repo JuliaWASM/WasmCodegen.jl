@@ -368,7 +368,11 @@ Bool; one that is no ordering of a store a ConcurrencyViolationError (and no val
 """
 function store_order!(fc::FnCtx, args::Vector{Any})
     length(args) == 3 && return const_value(fc, false)
-    order = checked_value!(fc, :setfield!, Symbol, args[4]::CGVal)
+    return store_order!(fc, :setfield!, args[4]::CGVal)
+end
+
+function store_order!(fc::FnCtx, name::Symbol, arg::CGVal)
+    order = checked_value!(fc, name, Symbol, arg)
     order.kind === Bottom && return order
     isconstant(order) || return call_runtime!(fc, Runtime.checked_store_order, CGVal[order])
     atomic = Runtime.store_order(constant_value(order))
@@ -385,16 +389,20 @@ atomicity (`atomic`, a Bool) is not the field's; whether it is thrown always.
 """
 function store_order_error!(fc::FnCtx, @nospecialize(T), k::Int, atomic::CGVal)
     field_atomic = Base.isfieldatomic(T, k)
-    err() = throw_error!(fc, Runtime.throw_concurrency_error,
-                         () -> const_value(fc, field_atomic ? "setfield!: atomic field cannot be written non-atomically" :
-                                                              "setfield!: non-atomic field cannot be written atomically"))
+    msg = field_atomic ? "setfield!: atomic field cannot be written non-atomically" :
+                         "setfield!: non-atomic field cannot be written atomically"
+    return store_order_error!(fc, field_atomic, atomic, msg)
+end
+
+function store_order_error!(fc::FnCtx, expected::Bool, atomic::CGVal, msg::String)
+    err() = throw_error!(fc, Runtime.throw_concurrency_error, () -> const_value(fc, msg))
     if isconstant(atomic)
-        constant_value(atomic) == field_atomic && return false
+        constant_value(atomic) == expected && return false
         err()
         return true
     end
     push_val!(fc, atomic)
-    field_atomic && emit!(fc.b, :i32_eqz)
+    expected && emit!(fc.b, :i32_eqz)
     if!(fc.b); err(); end!(fc.b)
     return false
 end
@@ -616,7 +624,7 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
     elseif f === Core.memoryrefset!
         return outlined_memoryrefset!(fc, args[1], args[2], args[4])
     elseif VERSION >= v"1.14-" && f === Core.memoryrefunset!
-        return emit_memoryrefunset!(fc, args[1], args[3])
+        return emit_memoryrefunset!(fc, args[1], args[2])
     elseif VERSION >= v"1.14-" && f === Core._task && fc.cgm.config.tasks === :none
         unsupported("the builtin Core._task (jl_new_task)", foreigncall_hint(:jl_new_task))
     elseif f === Core.memoryref_isassigned

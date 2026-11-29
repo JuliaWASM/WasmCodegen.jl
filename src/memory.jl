@@ -249,10 +249,17 @@ function emit_memoryrefset!(fc::FnCtx, r::CGVal, v::CGVal, bc)
     return v
 end
 
-function emit_memoryrefunset!(fc::FnCtx, r::CGVal, bc)
+function emit_memoryrefunset!(fc::FnCtx, r::CGVal, order::CGVal)
     E = ref_eltype(r.typ)
+    atomic = store_order!(fc, :memoryrefunset!, order)
+    atomic.kind === Bottom && return atomic
+    memory_atomic = r.typ.parameters[1] === :atomic
+    msg = memory_atomic ? "memoryrefunset!: atomic memory cannot be written non-atomically" :
+                          "memoryrefunset!: non-atomic memory cannot be written atomically"
+    store_order_error!(fc, memory_atomic, atomic, msg) && return bottom()
     ml = memory_layout(fc.cgm.types, E)
-    check_ref_bounds!(fc, r, ml, bc)
+    # Julia checks for empty memory even on an unchecked call.
+    check_ref_bounds!(fc, r, ml, nothing)
     # Native pointer-free elements (including inline unions) keep their value.
     if !zero_defined(E) && ml.elem.kind !== Ghost
         for k in 0:(ml.boxed ? 0 : ml.stride - 1)

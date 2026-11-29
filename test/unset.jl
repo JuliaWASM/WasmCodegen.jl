@@ -91,3 +91,19 @@ end
         @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(f, (Int,))
     end
 end
+
+@static if VERSION >= v"1.14-"
+    function unset_memoryref(n::Int, atomic::Bool)
+        r = Core.memoryrefnew(Memory{Int}(undef, n))
+        Core.memoryrefunset!(r, atomic ? :monotonic : :not_atomic, false)
+        return n
+    end
+
+    @testset "unsetting a memory reference" begin
+        @test_throws BoundsError unset_memoryref(0, false)
+        @test_throws ConcurrencyViolationError unset_memoryref(0, true)
+        @wtest unset_memoryref(1, false)
+        @wtest unset_memoryref(0, false)
+        @wtest unset_memoryref(0, true)
+    end
+end
