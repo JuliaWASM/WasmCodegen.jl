@@ -10,6 +10,9 @@ A new object of type `T` with the fields `args` (fewer than the fields of `T` le
 the rest undefined).
 """
 function emit_new!(fc::FnCtx, @nospecialize(T), args::Vector{CGVal})
+    if Runtime.new_has_hidden_fields(T)
+        return throw_error!(fc, Runtime.throw_error_message, const_value(fc, Runtime.new_hidden_fields_message(T)))
+    end
     l = layout(fc, T)
     l.kind === Ghost && return ghost(T, something(ghost_value(T)))
     if l.kind === Inline
@@ -365,7 +368,11 @@ Bool; one that is no ordering of a store a ConcurrencyViolationError (and no val
 """
 function store_order!(fc::FnCtx, args::Vector{Any})
     length(args) == 3 && return const_value(fc, false)
-    order = checked_value!(fc, :setfield!, Symbol, args[4]::CGVal)
+    return store_order!(fc, :setfield!, args[4]::CGVal)
+end
+
+function store_order!(fc::FnCtx, name::Symbol, arg::CGVal)
+    order = checked_value!(fc, name, Symbol, arg)
     order.kind === Bottom && return order
     isconstant(order) || return call_runtime!(fc, Runtime.checked_store_order, CGVal[order])
     atomic = Runtime.store_order(constant_value(order))
@@ -382,16 +389,20 @@ atomicity (`atomic`, a Bool) is not the field's; whether it is thrown always.
 """
 function store_order_error!(fc::FnCtx, @nospecialize(T), k::Int, atomic::CGVal)
     field_atomic = Base.isfieldatomic(T, k)
-    err() = throw_error!(fc, Runtime.throw_concurrency_error,
-                         () -> const_value(fc, field_atomic ? "setfield!: atomic field cannot be written non-atomically" :
-                                                              "setfield!: non-atomic field cannot be written atomically"))
+    msg = field_atomic ? "setfield!: atomic field cannot be written non-atomically" :
+                         "setfield!: non-atomic field cannot be written atomically"
+    return store_order_error!(fc, field_atomic, atomic, msg)
+end
+
+function store_order_error!(fc::FnCtx, expected::Bool, atomic::CGVal, msg::String)
+    err() = throw_error!(fc, Runtime.throw_concurrency_error, () -> const_value(fc, msg))
     if isconstant(atomic)
-        constant_value(atomic) == field_atomic && return false
+        constant_value(atomic) == expected && return false
         err()
         return true
     end
     push_val!(fc, atomic)
-    field_atomic && emit!(fc.b, :i32_eqz)
+    expected && emit!(fc.b, :i32_eqz)
     if!(fc.b); err(); end!(fc.b)
     return false
 end
@@ -612,6 +623,10 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         return outlined_memoryrefget!(fc, args[1], args[3], typ)
     elseif f === Core.memoryrefset!
         return outlined_memoryrefset!(fc, args[1], args[2], args[4])
+    elseif VERSION >= v"1.14-" && f === Core.memoryrefunset!
+        return emit_memoryrefunset!(fc, args[1], args[2])
+    elseif VERSION >= v"1.14-" && f === Core._task && fc.cgm.config.tasks === :none
+        unsupported("the builtin Core._task (jl_new_task)", foreigncall_hint(:jl_new_task))
     elseif f === Core.memoryref_isassigned
         return outlined_isassigned!(fc, args[1], args[3])
     elseif f === Core.memoryrefoffset
@@ -677,12 +692,12 @@ end
 """
 function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
-    all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts) && !isempty(Ts) ||
+    all(S -> is_type_kind(S) && !(type_kind_parameter(S) isa TypeVar), Ts) && !isempty(Ts) ||
         unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
     r = new_local!(fc, I32)
     emit!(fc.b, :i32_const, 0); emit!(fc.b, :local_set, r)
     for S in Ts
-        C = S.parameters[1]
+        C = type_kind_parameter(S)
         push_val!(fc, emit_egal!(fc, t, const_value(fc, C)))
         if!(fc.b)
         push_val!(fc, emit_isa!(fc, x, C)); emit!(fc.b, :local_set, r)
@@ -1295,7 +1310,7 @@ elem_may_be(@nospecialize(E), @nospecialize(P)) =
 # `Type{X}`. A variable of such a lower bound at more than one element is of one concrete type
 # (the diagonal rule); of another (`Real<:T`), it is not
 leaf_bound(@nospecialize(L)) =
-    L === Union{} || (L isa DataType && (isabstracttype(L) ? L.name === Type.body.name : isconcretetype(L)))
+    L === Union{} || is_type_kind(L) || (L isa DataType && isconcretetype(L))
 
 # whether a value of `T` may be a tuple whose concrete type the module does not have (an object
 # of `Tuple`, see `tuple_canon_func!`), which is tested by its elements: of a type that may
@@ -1304,7 +1319,7 @@ leaf_bound(@nospecialize(L)) =
 # the module, of which a tuple is an object of its own. A lower bound is not so tested.)
 may_be_tuple_object(@nospecialize(T)) = !isconcretetype(T) && may_hold_tuple_objects(T)
 may_hold_tuple_objects(@nospecialize(T)) =
-    T isa TypeVar ? may_hold_tuple_objects(T.lb) : !(Tuple <: T) && has_tuple_members(T)
+    T isa TypeVar ? VERSION < v"1.14-" && may_hold_tuple_objects(T.lb) : !(Tuple <: T) && has_tuple_members(T)
 # What the test of a concrete tuple type by its elements registers is registered where it is
 # tested by its type id alone too, in the same order: `Tuple`, then of each element what
 # `object_isa!` tests it against (the type id of its type, or the type object that is the only
@@ -1320,7 +1335,7 @@ function register_tuple_elements!(cgm, @nospecialize(T))
     end
 end
 function has_tuple_members(@nospecialize(T))
-    T isa TypeVar && return has_tuple_members(T.lb)
+    T isa TypeVar && return VERSION < v"1.14-" && has_tuple_members(T.lb)
     T isa Union && return any(has_tuple_members, Base.uniontypes(T))
     T isa UnionAll && return has_tuple_members(Base.unwrap_unionall(T))
     return T isa DataType && T.name === Tuple.name
@@ -1341,7 +1356,11 @@ variables at more than one element (`diagonal_vars_isa!`), of another shape the 
 error, as `typeof` of it (`Runtime.throw_isa_unknown`).
 """
 function tuple_type_isa!(fc::FnCtx, t::CGVal, @nospecialize(T); object::Bool=false)
-    T isa TypeVar && return tuple_type_isa!(fc, t, T.lb; object)
+    if T isa TypeVar
+        # Julia 1.14 no longer matches a concrete type against a free variable's lower bound.
+        VERSION >= v"1.14-" && return const_value(fc, false)
+        return tuple_type_isa!(fc, t, T.lb; object)
+    end
     Tuple <: T && return const_value(fc, true)
     if T isa Union
         # (the members that are tuple types first)

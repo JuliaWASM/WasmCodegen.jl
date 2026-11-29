@@ -257,7 +257,15 @@ end
         @wtest_approx la_qrp(n - 1)
         @wtest_approx la_lsq(n - 1)
     end
-    @wtest la_gemm32(1)
+    @static if VERSION >= v"1.14-"
+        expected = la_gemm32(1)
+        got = wasm_run(wcompile(la_gemm32, (Int,)), "la_gemm32", 1; rettype=typeof(expected))
+        # The matrix sum is accumulated in Float32 before the result is widened.
+        @test got isa typeof(expected) && got[1:2] === expected[1:2] &&
+              isapprox(got[3], expected[3]; rtol=0, atol=eps(Float32(expected[3])))
+    else
+        @wtest la_gemm32(1)
+    end
     @wtest_approx la_mul!(1)
     @wtest_approx la_tri(1)
     @wtest_approx la_rankdef(1)

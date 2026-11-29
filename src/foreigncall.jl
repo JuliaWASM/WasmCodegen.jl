@@ -19,10 +19,10 @@ end
 
 # the library of a foreign call `ccall((name, library), ...)` given as a constant string, in
 # the forms `foreigncall_name` accepts
-function foreigncall_library(@nospecialize(x))
+function foreigncall_library(@nospecialize(x), world::UInt)
     x isa QuoteNode && (x = x.value)
     x isa Tuple && return length(x) == 2 && x[2] isa String ? x[2] : nothing
-    x isa GlobalRef && isconst(x.mod, x.name) && return foreigncall_library(getglobal(x.mod, x.name))
+    x isa GlobalRef && isconst(x.mod, x.name) && return foreigncall_library(getglobal(x.mod, x.name), world)
     lib = if x isa Expr && x.head === :call && length(x.args) == 3 &&
              (x.args[1] === Core.tuple || x.args[1] == GlobalRef(Core, :tuple))
         # `Core.tuple(name, library)` (Julia 1.12; the callee is a `GlobalRef` in its IR)
@@ -35,6 +35,12 @@ function foreigncall_library(@nospecialize(x))
     end
     lib isa QuoteNode && (lib = lib.value)
     # (a constant naming it: `Base.PCRE.PCRE_LIB`)
+    @static if VERSION >= v"1.14-"
+        if lib isa Core.BindingPartition
+            c = const_global(world, global_ref(lib))
+            return c !== nothing && something(c) isa String ? something(c) : nothing
+        end
+    end
     lib isa GlobalRef && isconst(lib.mod, lib.name) && (lib = getglobal(lib.mod, lib.name))
     return lib isa String ? lib : nothing
 end
@@ -177,6 +183,11 @@ function foreign_function(config::Config, name, lib)
     for ((n, l), f) in config.foreign_functions
         n === name && l == lib && return f
     end
+    if VERSION >= v"1.14-" && lib == Base.PCRE.PCRE_LIB && lib != "libpcre2-8"
+        # Julia names the platform's PCRE2 library explicitly. Keep the portable name
+        # in existing configurations, after an exact match for the call's library.
+        return foreign_function(config, name, "libpcre2-8")
+    end
     return nothing
 end
 
@@ -216,7 +227,7 @@ function emit_foreigncall!(fc::FnCtx, ex::Expr, @nospecialize(typ))
     name = foreigncall_name(ex.args[1])
     nargs = length(ex.args[3]::Core.SimpleVector)
     args = Any[operand(fc, a) for a in ex.args[6:5+nargs]]
-    lib = foreigncall_library(ex.args[1])
+    lib = foreigncall_library(ex.args[1], fc.cgm.world.world)
     # (a function the program implements, before the host's of a library it declares)
     if lib == SIMD128.LIBRARY && name isa Symbol && startswith(String(name), "wasm_simd_")
         return emit_simd!(fc, String(name)[11:end], args, typ)   # SIMD128 (simd128.jl)

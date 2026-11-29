@@ -70,8 +70,14 @@ dyn_count(n::Int) = dyn_eq(cyc_id(Any[Any[n], Int[2]]), cyc_id(Any[Any[n], Int[2
     mi = WasmCodegen.entry_instance(cyc_count, (Int,))
     args = VERSION >= v"1.13-" ? (WasmCodegen.CC.TRIM_UNSAFE, false) : (WasmCodegen.CC.TRIM_UNSAFE,)
     raw = WasmCodegen.CC.typeinf_ext_toplevel(Any[mi], UInt[Base.get_world_counter()], args...)
-    # (the case: native inference leaves invokes of instances without code)
-    @test !isempty(WasmCodegen.uncompiled_invoke_targets(raw, Base.get_world_counter()))
+    # Julia 1.14 returns the code and cache entries separately and enqueues unprepared
+    # invokes itself in trim mode. Earlier versions leave the invokes for us to link.
+    @static if VERSION >= v"1.14-"
+        code, _ = raw
+        @test any(item -> item isa Core.CodeInstance && WasmCodegen.CC.get_ci_mi(item) === mi, code)
+    else
+        @test !isempty(WasmCodegen.uncompiled_invoke_targets(raw, Base.get_world_counter()))
+    end
     report = WasmCodegen.trim_check([mi])
     @test !occursin("unresolved invoke", report)
     @wtest cyc_count(3)

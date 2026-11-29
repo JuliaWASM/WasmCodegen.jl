@@ -496,6 +496,11 @@ end
 
 ## `Core.apply_type` and `new` of types known only at run time (see `reflection.jl`)
 
+new_has_hidden_fields(@nospecialize(C)) =
+    VERSION >= v"1.14-" && C isa DataType && Base.datatype_hashiddenfields(C)
+new_hidden_fields_message(C::DataType) =
+    string("new: ", nameof(C), " has hidden fields and can only be allocated by the runtime")
+
 """
     new_as(C, x1, …, xn)
 
@@ -508,6 +513,7 @@ function new_as end
 
 # (the generated body: checks in field order, then `new` of the checked values)
 function new_as_body(@nospecialize(C), n::Int)
+    new_has_hidden_fields(C) && return :(throw_error_message($(new_hidden_fields_message(C))))
     xs = [Symbol(:x, i) for i in 1:n]
     body = Expr(:block)
     for i in 1:n
