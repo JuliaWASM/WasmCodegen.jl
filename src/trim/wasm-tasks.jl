@@ -40,6 +40,9 @@ end
 # body through a field of type `Any`). On Julia 1.13 this method replaces Base's; on 1.12, whose
 # `threading_run(fun, static)` takes any `static`, it is the more specific one `@threads` calls.
 @eval Base.Threads @noinline function threading_run(fun::F, static::Bool) where {F}
+    if VERSION >= v"1.14-" && static && ccall(:jl_in_threaded_region, Cint, ()) != 0
+        error("`@threads :static` cannot be used concurrently or nested")
+    end
     ccall(:jl_enter_threaded_region, Cvoid, ())
     n = threadpoolsize()
     tid_offset = threadpoolsize(:interactive)
