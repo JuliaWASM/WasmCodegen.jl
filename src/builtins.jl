@@ -614,6 +614,8 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         return outlined_memoryrefset!(fc, args[1], args[2], args[4])
     elseif VERSION >= v"1.14-" && f === Core.memoryrefunset!
         return emit_memoryrefunset!(fc, args[1], args[3])
+    elseif VERSION >= v"1.14-" && f === Core._task && fc.cgm.config.tasks === :none
+        unsupported("the builtin Core._task (jl_new_task)", foreigncall_hint(:jl_new_task))
     elseif f === Core.memoryref_isassigned
         return outlined_isassigned!(fc, args[1], args[3])
     elseif f === Core.memoryrefoffset
