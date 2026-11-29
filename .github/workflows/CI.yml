@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.12', '1.13']
+        version: ['1.12', '1.13', '1.14']
         host: ['js']
         include:
           # the suite compiled for WASI (`Config(host = :wasi)`), run by Node's node:wasi
@@ -34,6 +34,7 @@ jobs:
       - uses: julia-actions/setup-julia@v2
         with:
           version: ${{ matrix.version }}
+          include-all-prereleases: ${{ matrix.version == '1.14' }}
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
