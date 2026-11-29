@@ -10,6 +10,9 @@ A new object of type `T` with the fields `args` (fewer than the fields of `T` le
 the rest undefined).
 """
 function emit_new!(fc::FnCtx, @nospecialize(T), args::Vector{CGVal})
+    if Runtime.new_has_hidden_fields(T)
+        return throw_error!(fc, Runtime.throw_error_message, const_value(fc, Runtime.new_hidden_fields_message(T)))
+    end
     l = layout(fc, T)
     l.kind === Ghost && return ghost(T, something(ghost_value(T)))
     if l.kind === Inline
@@ -1308,7 +1311,7 @@ leaf_bound(@nospecialize(L)) =
 # the module, of which a tuple is an object of its own. A lower bound is not so tested.)
 may_be_tuple_object(@nospecialize(T)) = !isconcretetype(T) && may_hold_tuple_objects(T)
 may_hold_tuple_objects(@nospecialize(T)) =
-    T isa TypeVar ? may_hold_tuple_objects(T.lb) : !(Tuple <: T) && has_tuple_members(T)
+    T isa TypeVar ? VERSION < v"1.14-" && may_hold_tuple_objects(T.lb) : !(Tuple <: T) && has_tuple_members(T)
 # What the test of a concrete tuple type by its elements registers is registered where it is
 # tested by its type id alone too, in the same order: `Tuple`, then of each element what
 # `object_isa!` tests it against (the type id of its type, or the type object that is the only
@@ -1324,7 +1327,7 @@ function register_tuple_elements!(cgm, @nospecialize(T))
     end
 end
 function has_tuple_members(@nospecialize(T))
-    T isa TypeVar && return has_tuple_members(T.lb)
+    T isa TypeVar && return VERSION < v"1.14-" && has_tuple_members(T.lb)
     T isa Union && return any(has_tuple_members, Base.uniontypes(T))
     T isa UnionAll && return has_tuple_members(Base.unwrap_unionall(T))
     return T isa DataType && T.name === Tuple.name
@@ -1345,7 +1348,11 @@ variables at more than one element (`diagonal_vars_isa!`), of another shape the 
 error, as `typeof` of it (`Runtime.throw_isa_unknown`).
 """
 function tuple_type_isa!(fc::FnCtx, t::CGVal, @nospecialize(T); object::Bool=false)
-    T isa TypeVar && return tuple_type_isa!(fc, t, T.lb; object)
+    if T isa TypeVar
+        # Julia 1.14 no longer matches a concrete type against a free variable's lower bound.
+        VERSION >= v"1.14-" && return const_value(fc, false)
+        return tuple_type_isa!(fc, t, T.lb; object)
+    end
     Tuple <: T && return const_value(fc, true)
     if T isa Union
         # (the members that are tuple types first)

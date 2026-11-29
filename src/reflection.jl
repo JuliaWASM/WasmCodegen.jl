@@ -1339,6 +1339,8 @@ opaque_layout(@nospecialize(C)) =
 # "invalid struct allocation")
 function new_case_kind(ts::Types, @nospecialize(C), @nospecialize(Tinf), n::Int)
     (C isa DataType && isconcretetype(C) && C isa Tinf) || return false
+    # Emit the native hidden-field error before checking the arity.
+    Runtime.new_has_hidden_fields(C) && return true
     opaque_layout(C) && return false
     any(R -> C === R, RUNTIME_TYPES) && return false
     fieldcount(C) - C.name.n_uninitialized <= n <= fieldcount(C) || return nothing
@@ -1453,7 +1455,8 @@ function finish_new!(cgm::CGModule)
             # (of any concrete type of a struct's layout, as `jl_new_structt` checks the number
             # before the type: also of those `new` builds no case of, `UnionAll`, ...; of an opaque
             # layout, `String`, the TypeError comes first)
-            (C isa DataType && isconcretetype(C) && !opaque_layout(C) && fieldcount(C) != n &&
+            (C isa DataType && isconcretetype(C) && !opaque_layout(C) &&
+             !Runtime.new_has_hidden_fields(C) && fieldcount(C) != n &&
              any(B -> C isa B, bounds)) || continue
             emit!(b, :local_get, tid); emit!(b, :i32_const, id); emit!(b, :i32_eq)
             if!(b)
