@@ -486,6 +486,7 @@ function emit_stmt_or_trap!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ), 
     frames = copy(fc.b.frames)
     inits = copy(fc.b.inits)
     depth = fc.depth
+    fc.stmtidx = idx
     try
         ms = get(fc.uses.splitfields, idx, nothing)
         res = ms === nothing ? emit_stmt!(fc, stmt, typ) : emit_split_field!(fc, stmt, typ, ms)

@@ -28,17 +28,21 @@ end
 function push_type_index!(cgm::CGModule, b::Builder, (g, seg, n), p::Int, k::Int)
     i32s = array_type!(cgm.types, I32)
     st = type_object_type!(cgm.types)
-    emit!(b, :global_get, g); emit!(b, :ref_is_null)
-    if!(b)
-    emit!(b, :i32_const, 0); emit!(b, :i32_const, n); emit!(b, :array_new_data, i32s, seg)
-    emit!(b, :global_set, g)
-    end!(b)
-    emit!(b, :global_get, g)
+    push_lazy_data_array!(b, i32s, g, seg, n)
     # (a type object's type id is its third field)
     emit!(b, :local_get, p); emit!(b, :ref_cast, st); emit!(b, :struct_get, st, 2)
     emit!(b, :array_get, i32s)
     emit!(b, :local_tee, k); emit!(b, :i32_const, 0); emit!(b, :i32_lt_s)
     if!(b); unreachable!(b); end!(b)
+end
+
+function push_lazy_data_array!(b::Builder, arr::TypeRef, g::Global, seg, n::Int)
+    emit!(b, :global_get, g); emit!(b, :ref_is_null)
+    if!(b)
+    emit!(b, :i32_const, 0); emit!(b, :i32_const, n); emit!(b, :array_new_data, arr, seg)
+    emit!(b, :global_set, g)
+    end!(b)
+    emit!(b, :global_get, g)
 end
 
 """
@@ -280,6 +284,210 @@ end
 
 ## isa of type objects
 
+isa_type_error!(fc::FnCtx, t::CGVal, name::Symbol=:isa) =
+    throw_error!(fc, Runtime.throw_builtin_type_error, const_value(fc, name),
+                 () -> convert_repr(fc, const_value(fc, Type), Any), () -> convert_repr(fc, t, Any))
+
+struct RuntimeIsaSite
+    info::FuncInfo
+    sci::Any
+    stmtidx::Int
+    rhs::Any
+    trap::Func
+end
+
+function emit_runtime_isa!(fc::FnCtx, x::CGVal, t::CGVal, name::Symbol=:isa)
+    cgm = fc.cgm
+    ts = cgm.types
+    if !(t.typ <: Type)
+        tag = emit_isa!(fc, t, Type)
+        if isconstant(tag)
+            constant_value(tag) || return isa_type_error!(fc, t, name)
+        else
+            push_val!(fc, tag); emit!(fc.b, :i32_eqz)
+            if!(fc.b); isa_type_error!(fc, t, name); end!(fc.b)
+        end
+    end
+    jl = jlvalue_ref(ts)
+    f = get!(() -> add_func!(cgm.mod, "jl_runtime_isa", ValType[jl, jl], ValType[I32]),
+             cgm.helpers, :runtime_isa)
+    push_val!(fc, convert_repr(fc, x, Any))
+    push_val!(fc, convert_repr(fc, t, Any))
+    call!(fc.b, f)
+    if typeintersect(x.typ, Tuple) !== Union{}
+        # The shared lookup returns -1 if the tuple's type is not in the image and
+        # membership depends on its shape. Resolve whether that can happen once the
+        # image is complete, keeping the diagnostic and trap at the requesting site.
+        result = new_local!(fc, I32)
+        emit!(fc.b, :local_tee, result); emit!(fc.b, :i32_const, -1); emit!(fc.b, :i32_eq)
+        if!(fc.b)
+        trap = add_func!(cgm.mod, "jl_runtime_isa_unsupported", ValType[], ValType[])
+        sites = get!(() -> RuntimeIsaSite[], cgm.helpers, :runtime_isa_sites)
+        push!(sites, RuntimeIsaSite(fc.info, fc.sci, fc.stmtidx, t.typ, trap))
+        call!(fc.b, trap); unreachable!(fc.b)
+        end!(fc.b)
+        emit!(fc.b, :local_get, result)
+    end
+    return pop_val!(fc, Bool)
+end
+
+# The tuple emitter checks these targets element by element, including the common
+# diagonal form. More general constraints can require a concrete tuple type.
+function runtime_isa_tuple_supported(@nospecialize(T))
+    may_be_tuple_object(T) || return true
+    T isa Union && return all(runtime_isa_tuple_supported, Base.uniontypes(T))
+    if T isa UnionAll
+        D = tuple_datatype(T)
+        if D === nothing
+            bound_tuple_shape(T) === nothing && return false
+            D = tuple_bounds_type(T)
+        end
+        T = D
+    end
+    T isa DataType && T.name === Tuple.name || return false
+    return all(T.parameters) do P
+        P isa Core.TypeofVararg && (P = isdefined(P, :T) ? P.T : Any)
+        !Base.has_free_typevars(P) && runtime_isa_tuple_supported(P)
+    end
+end
+
+function add_runtime_isa_tuple_cases!(cgm::CGModule)
+    haskey(cgm.helpers, :runtime_isa) || return 0
+    any(k -> k isa Tuple && k[1] === :tuple_canon, keys(cgm.helpers)) || return 0
+    cases = get!(() -> Dict{Int32,FuncInfo}(), cgm.helpers, :runtime_isa_tuple_cases)
+    n = length(cases)
+    for T in type_objects(cgm)
+        may_be_tuple_object(T) && runtime_isa_tuple_supported(T) || continue
+        get!(cases, cgm.types.typeids[T]) do
+            runtime_function!(cgm, Runtime.isa_tuple, (Any, Val{T}))
+        end
+    end
+    return length(cases) - n
+end
+
+function runtime_isa_case_failed(cgm::CGModule, info::FuncInfo, seen::IdSet{FuncInfo})
+    info in seen && return false
+    push!(seen, info)
+    img = cgm.image
+    (info in img.failed_owners || haskey(img.suppressed, info)) && return true
+    return any(child -> runtime_isa_case_failed(cgm, child, seen), get(img.optional_children, info, ()))
+end
+
+function runtime_isa_row(ts::Types, types, @nospecialize(T), width::Int, type_values::Bool)
+    row = zeros(UInt8, type_values ? 2width : width)
+    setbit!(offset, id) = (row[offset + (id >> 3) + 1] |= UInt8(1) << (id & 7))
+    for (id, A) in enumerate(ts.typelist)
+        (A === Tuple || isconcretetype(A)) && A <: T && setbit!(0, id)
+    end
+    if type_values
+        for A in types
+            A isa T && setbit!(width, ts.typeids[A])
+        end
+    end
+    return row
+end
+
+function finish_runtime_isa!(cgm::CGModule)
+    f = get(cgm.helpers, :runtime_isa, nothing)
+    f === nothing && return
+    ts = cgm.types
+    types = type_objects(cgm)
+    nids = length(ts.typelist) + 1
+    width = cld(nids, 8)
+    tupleid = get(ts.typeids, Tuple, Int32(0))
+    anon_tuples = any(k -> k isa Tuple && k[1] === :tuple_canon, keys(cgm.helpers))
+    uncertain = Any[]
+    tuple_cases = get(cgm.helpers, :runtime_isa_tuple_cases, Dict{Int32,FuncInfo}())
+    usable_cases = Dict(id => info.func for (id, info) in tuple_cases
+                        if !runtime_isa_case_failed(cgm, info, IdSet{FuncInfo}()))
+    # Nonconcrete targets share identical rows of subtype bits indexed by header id.
+    # If a type object's answer can differ from its kind's, store a second row
+    # indexed by its represented id. The low bits flag type objects and tuples.
+    descriptors = fill(Int32(-1), isempty(types) ? 0 : ts.typeids[last(types)] + 1)
+    bits = UInt8[]
+    offsets = Dict{Vector{UInt8},Int}()
+    for T in types
+        isconcretetype(T) && continue
+        flags = 0
+        if anon_tuples && may_be_tuple_object(T)
+            haskey(usable_cases, ts.typeids[T]) || push!(uncertain, T)
+            flags |= 2
+        end
+        type_values = any(A -> (A isa T) != (typeof(A) <: T), types)
+        type_values && (flags |= 1)
+        row = runtime_isa_row(ts, types, T, width, type_values)
+        offset = get!(offsets, row) do
+            offset = length(bits)
+            append!(bits, row)
+            offset
+        end
+        descriptors[ts.typeids[T] + 1] = 4offset + flags
+    end
+    for site in pop!(cgm.helpers, :runtime_isa_sites, RuntimeIsaSite[])
+        b = Builder(cgm.mod, site.trap)
+        if any(T -> T isa site.rhs, uncertain)
+            err = Unsupported("runtime isa of a tuple whose concrete type is not in the image against a tuple-restricted type")
+            add_unsupported_location!(err, site.info.mi, site.sci, site.stmtidx)
+            if site.info in cgm.image.optional
+                push!(get!(() -> Any[], cgm.image.suppressed, site.info), site.info.mi => err)
+            else
+                push!(cgm.diagnostics, site.info.mi => err)
+            end
+            emit_unsupported_trap!(cgm, b, err)
+        else
+            unreachable!(b)
+        end
+        finish!(b)
+    end
+
+    b = Builder(cgm.mod, f)
+    lhs, rhs = add_local!(f, I32), add_local!(f, I32)
+    st = type_object_type!(ts)
+    emit!(b, :local_get, 0); emit!(b, :struct_get, ts.jlvalue, 0); emit!(b, :local_set, lhs)
+    emit!(b, :local_get, 1); emit!(b, :ref_cast, st); emit!(b, :struct_get, st, 2); emit!(b, :local_set, rhs)
+    if !isempty(bits)
+        desc, offset = add_local!(f, I32), add_local!(f, I32)
+        i32s, i8s = array_type!(ts, I32), array_type!(ts, I8)
+        idx = index_global!(cgm, "jl_runtime_isa_index", descriptors)
+        push_lazy_data_array!(b, i32s, idx...)
+        emit!(b, :local_get, rhs); emit!(b, :array_get, i32s); emit!(b, :local_tee, desc)
+        emit!(b, :i32_const, 0); emit!(b, :i32_ge_s)
+        if!(b)
+        if !isempty(uncertain) || !isempty(usable_cases)
+            emit!(b, :local_get, desc); emit!(b, :i32_const, 2); emit!(b, :i32_and)
+            emit!(b, :local_get, lhs); emit!(b, :i32_const, tupleid); emit!(b, :i32_eq)
+            emit!(b, :i32_mul)
+            if!(b)
+            for id in sort!(collect(keys(usable_cases)))
+                emit!(b, :local_get, rhs); emit!(b, :i32_const, id); emit!(b, :i32_eq)
+                if!(b); emit!(b, :local_get, 0); call!(b, usable_cases[id]); return!(b); end!(b)
+            end
+            emit!(b, :i32_const, -1); return!(b)
+            end!(b)
+        end
+        emit!(b, :local_get, desc); emit!(b, :i32_const, 2); emit!(b, :i32_shr_u); emit!(b, :local_set, offset)
+        if any(d -> d >= 0 && isodd(d), descriptors)
+            emit!(b, :local_get, desc); emit!(b, :i32_const, 1); emit!(b, :i32_and)
+            emit!(b, :local_get, 0); emit!(b, :ref_test, st); emit!(b, :i32_and)
+            if!(b)
+            emit!(b, :local_get, 0); emit!(b, :ref_cast, st); emit!(b, :struct_get, st, 2); emit!(b, :local_set, lhs)
+            emit!(b, :local_get, offset); emit!(b, :i32_const, width); emit!(b, :i32_add); emit!(b, :local_set, offset)
+            end!(b)
+        end
+        g = add_global!(cgm.mod, "jl_runtime_isa_bits", RefType(i8s, true), true, Inst[Inst(:ref_null, i8s)])
+        push_lazy_data_array!(b, i8s, g, add_data!(cgm.mod, bits), length(bits))
+        emit!(b, :local_get, offset)
+        emit!(b, :local_get, lhs); emit!(b, :i32_const, 3); emit!(b, :i32_shr_u)
+        emit!(b, :i32_add); emit!(b, :array_get_u, i8s)
+        emit!(b, :local_get, lhs); emit!(b, :i32_const, 7); emit!(b, :i32_and)
+        emit!(b, :i32_shr_u); emit!(b, :i32_const, 1); emit!(b, :i32_and)
+        return!(b)
+        end!(b)
+    end
+    emit!(b, :local_get, lhs); emit!(b, :local_get, rhs); emit!(b, :i32_eq)
+    finish!(b)
+end
+
 """
     type_isa_func!(cgm, T) -> Func
 
@@ -507,7 +715,7 @@ function compile_runtime_cases!(cgm::CGModule)
     with_optional_config(cgm) do
         while true
             n = add_reflection_types!(cgm) + add_objectid_cases!(cgm) + add_tuple_elem_cases!(cgm) + add_tuple_cases!(cgm) +
-                add_by_type_cases!(cgm) + add_getfield_any_cases!(cgm) + add_new_cases!(cgm)
+                add_by_type_cases!(cgm) + add_getfield_any_cases!(cgm) + add_new_cases!(cgm) + add_runtime_isa_tuple_cases!(cgm)
             n == 0 && break
             process_worklist!(cgm)
         end

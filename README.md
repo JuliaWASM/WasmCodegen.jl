@@ -135,6 +135,11 @@ sites prints its diagnostic to guest stderr and executes a WebAssembly `unreacha
 This option controls code emission. The inference verifier is configured separately with
 `verify`.
 
+`isa(value, T)` can use a type `T` selected at run time, including when it is loaded
+from a `Vector{Any}`. WasmCodegen can test the types present in the compiled image.
+Some tuple constraints require a concrete tuple type in the image and cause a build-time
+diagnostic if the check cannot be implemented exactly.
+
 The module is optimized by `wasm-opt -O3` (Binaryen_jll). Use
 `Config(optimize = nothing)` to inspect the raw module.
 

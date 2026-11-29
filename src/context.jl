@@ -210,6 +210,8 @@ mutable struct FnCtx
     yields_if::Vector{Bool}
     "The SSA index of the control flow operation being emitted."
     opidx::Int
+    "The SSA index of the current statement."
+    stmtidx::Int
     "The enclosing `try` bodies."
     tries::Vector{TryTarget}
     "The handler arguments upsilon statements assign, by statement."
@@ -227,7 +229,7 @@ end
 
 FnCtx(cgm::CGModule, info::FuncInfo, sci, b::Builder, args::Vector{CGVal}=CGVal[]) =
     FnCtx(cgm, info, sci, b, args, Dict{Int,Any}(), Dict{Int,FlowVal}(), LoopTarget[], 0,
-          Vector{FlowVal}[], Dict{Int,Any}(), Set{Int}(), Uses(), Bool[], 0, TryTarget[],
+          Vector{FlowVal}[], Dict{Int,Any}(), Set{Int}(), Uses(), Bool[], 0, 0, TryTarget[],
           Dict{Int,CGVal}(), Dict{Int,Int}(), Dict{Int,NTuple{4,Int}}(),
           Dict{Tuple{Int,StorageType},NTuple{4,Int}}(), Dict{Vector{Int},Int}())
 

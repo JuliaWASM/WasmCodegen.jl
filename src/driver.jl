@@ -307,6 +307,7 @@ function finish_module!(cgm::CGModule)
     finish_pointers!(cgm)
     finish_types!(cgm)
     finish_subtype!(cgm)
+    finish_runtime_isa!(cgm)
     check_unsupported!(cgm)
     finish_host!(cgm)
     length(cgm.types.typelist) == ntypes ||
