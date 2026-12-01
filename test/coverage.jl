@@ -247,6 +247,11 @@ mem_once_union(i::Int) = (m = Memory{Union{Nothing,Int}}(undef, 1); Core.memoryr
 struct CovCount; n::Int; end
 CovCount(a::CovCount, i::Int) = CovCount(a.n + i)
 amem_ctor(i::Int) = (m = AtomicMemory{CovCount}(undef, 1); @atomic m[1] = CovCount(i); (@atomic m[1] CovCount 3).second.n)
+# (and a callable whose only field is a type: nothing stored)
+struct CovAddAs{T}; typ::Type{T}; end
+(a::CovAddAs)(x, y) = a.typ(x + y)
+const COV_ADDAS = CovAddAs(Int)
+amem_addas(i::Int) = (m = AtomicMemory{Int}(undef, 1); @atomic m[1] = i; (@atomic m[1] COV_ADDAS 3).second)
 glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglobalonce!(@__MODULE__, :COV_G_ONCE, 0); (a, b, COV_G_ONCE))
 
 @testset "atomics on memory and globals" begin
@@ -262,6 +267,7 @@ glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglo
           occursin("Union{Nothing, Int64}", sprint(showerror, err))
     @wtest mem_once_union(4)
     @wtest amem_ctor(4)
+    @wtest amem_addas(4)
     # (compiled before the native run defines the global: the module's image has it undefined)
     c = wcompile(glob_once, (Int,))
     @test wasm_run(c, "glob_once", 4; rettype=Tuple{Bool,Bool,Int}) == (true, false, 4)

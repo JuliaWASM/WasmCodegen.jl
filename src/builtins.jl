@@ -151,8 +151,8 @@ function emit_atomic!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecial
     elseif op === :modify
         fn, v = vals[1]::CGVal, vals[2]::CGVal
         isconstant(fn) || unsupported(f, " of a function not known at compile time")
-        # (the function is called as a value without fields, or as the type it is)
-        (constant_value(fn) isa Type || Base.issingletontype(typeof(constant_value(fn)))) ||
+        # (the function is called as the constant it is: a type, or a value that has nothing stored)
+        (constant_value(fn) isa Type || isempty(layout(fc, typeof(constant_value(fn))).leaves)) ||
             unsupported(f, " of a function with fields (of type ", typeof(constant_value(fn)), ")")
         old = get()
         new = call_runtime!(fc, constant_value(fn), CGVal[old, v])
