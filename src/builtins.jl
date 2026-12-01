@@ -653,7 +653,10 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     # (of a type object known only at run time: from the table its field is read from, `get_field`)
     g = nothing
     if T isa DataType && isconcretetype(T)
-        g = get(Runtime.TYPE_FIELDS, (T, fieldname(T, i)), get(Runtime.TYPE_FIELDS_DEFINED, (T, fieldname(T, i)), nothing))
+        # (no field of the type: natively false)
+        1 <= i <= fieldcount(T) || return const_value(fc, false)
+        key = (T, fieldname(T, i))
+        g = get(() -> get(Runtime.TYPE_FIELDS_DEFINED, key, nothing), Runtime.TYPE_FIELDS, key)
     elseif T <: Type
         isconstant(x) && return const_value(fc, isdefined(constant_value(x), i))
         unsupported("isdefined on a field of a type object of type ", T, " (not known to be a DataType, a UnionAll or a Union)")

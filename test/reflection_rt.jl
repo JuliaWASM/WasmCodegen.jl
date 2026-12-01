@@ -282,6 +282,7 @@ odd_super(i::Int) = getfield(RT_ODD[i], :super) === Any
 const RT_ABS = AbstractVector[[1], [2]]
 abs_isdefined(i::Int) = isdefined(RT_ABS[i], 1)
 dt_instance(i::Int) = isdefined(DataType[Int, Nothing, RWidget][i], :instance)
+dt_nofield(i::Int) = isdefined(rdt(i), Core.compilerbarrier(:const, 9))
 const RT_ANYTYPES = Type[Base.unwrap_unionall(RPair{Int}), Int, Vector]
 type_isdefined(i::Int) = isdefined(RT_ANYTYPES[i], 4)
 dt_typeof_name(i::Int) = (x = RT_VALS[i]; (hash(String(nameof(typeof(x)))), fieldcount(typeof(x))))
@@ -309,6 +310,7 @@ un_fields(i::Int) = (U = RT_UNS[i]::Union; (length(Base.uniontypes(U)), U.a === 
     for i in 1:3
         @wtest dt_instance(i)
     end
+    @wtest dt_nofield(1)
     # (of a type object of a kind not known: which field the index is of is not either)
     @test_throws WasmCodegen.UnsupportedConstructs wcompile(type_isdefined, (Int,))
     for i in 1:7
