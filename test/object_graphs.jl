@@ -363,7 +363,9 @@ module HoldsMethods
     g(@nospecialize(x), ys...) = 1
     f(0)
     const M = Ref{Method}(which(f, (Int,)))
-    const MS = Method[which(f, (Int,)), which(f, (Float64, Float64)), which(g, (Int, Int))]
+    # (the last is the body of `f`'s method with a keyword argument: the one with `nkw` of 1)
+    const MS = Method[which(f, (Int,)), which(f, (Float64, Float64)), which(g, (Int, Int)),
+                      only(methods(Base.bodyfunction(which(f, (Float64, Float64)))))]
     const MI = first(Base.method_instances(f, Tuple{Int}, Base.get_world_counter()))
     # (a MethodInstance whose `specTypes` is not set, and one of a `specTypes` that is not a type)
     const UNSET = (mi = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ()); mi.def = HoldsMethods; Ref{Any}(mi))
@@ -384,8 +386,8 @@ end
 
 @testset "fields of Methods and MethodInstances held by the image" begin
     @wtest HoldsMethods.method_fields(1.0)
-    @test length(unique(HoldsMethods.numbers.(1:3))) == 3
-    for i in 1:3
+    @test length(unique(HoldsMethods.numbers.(1:4))) == 4 && HoldsMethods.numbers(4)[2] == 1
+    for i in 1:4
         @wtest HoldsMethods.numbers(i)
     end
     @wtest HoldsMethods.mi_fields(1.0)
