@@ -436,6 +436,10 @@ function new_object_global!(img::Image, @nospecialize(x))
         return g
     elseif T === Core.SimpleVector
         return tuple_array_global!(img, x, l)
+    elseif T === Method
+        return fields_object_global!(img, x, method_object_type!(ts), METHOD_FIELDS)
+    elseif T === Core.MethodInstance
+        return fields_object_global!(img, x, method_instance_type!(ts), METHOD_INSTANCE_FIELDS)
     elseif any(R -> T === R, OPAQUE_RUNTIME_TYPES)
         # an object the program holds but does not read (a CodeInstance kept in a build
         # record): the header only, so that `===` and `typeof` work; a field read of it is
@@ -1032,8 +1036,40 @@ function trap_function!(cgm::CGModule, info)
 end
 
 # runtime objects serialized with their header only (modules are named objects, above): a
-# `GlobalRef`'s binding too (whose `globalref` refers back to it)
+# `GlobalRef`'s binding too (whose `globalref` refers back to it). A `Method` and a
+# `MethodInstance` have some of their fields besides (`fields_object_global!`)
 const OPAQUE_RUNTIME_TYPES = Any[Core.CodeInstance, Core.MethodInstance, Method, Core.Binding]
+
+# a runtime object of the header and some of its fields (`fields`, each as `fields_object_slot`
+# of its declared type; null where it is not set), in the struct type `st`
+# (`method_object_type!`, `method_instance_type!`)
+function fields_object_global!(img::Image, @nospecialize(x), st, fields)
+    ts = types(img)
+    init = Inst[Inst(:i32_const, typeid!(ts, typeof(x))), header_hash(img, x)]
+    T = typeof(x)
+    # (a field that refers back to `x` is a cycle, which these objects do not have natively)
+    push!(img.inprogress, x)
+    try
+        for f in fields
+            i = Base.fieldindex(T, f)
+            S = fields_object_slot(fieldtype(T, i))
+            if isdefined(x, i)
+                # (a pointer as in any mutable object of the image: `struct_global!`)
+                raw = (T, f) in img.cgm.config.image_pointer_fields
+                append!(init, const_leaves(img, raw ? getfield(x, i) : image_field(x, i), S; raw_pointer=raw,
+                                           reset_pointers=!raw && resets_boxed_pointers(T, i)))
+            else
+                push!(init, default_inst(only(layout(ts, S).leaves).type))
+            end
+        end
+    finally
+        delete!(img.inprogress, x)
+    end
+    push!(init, Inst(:struct_new, st))
+    g = add_global!(img.cgm.mod, global_name(img, x), RefType(st, false), false, init)
+    img.globals[x] = g
+    return g
+end
 
 function opaque_object_global!(img::Image, @nospecialize(x))
     ts = types(img)

@@ -302,6 +302,18 @@ function get_field(fc::FnCtx, x::CGVal, i::Int)
         v = pop_val!(fc, FT)
         check_field_defined!(fc, T, i, v)
         return v
+    elseif (T === Method && fieldname(T, i) in METHOD_FIELDS) ||
+           (T === Core.MethodInstance && fieldname(T, i) in METHOD_INSTANCE_FIELDS)
+        fs = T === Method ? METHOD_FIELDS : METHOD_INSTANCE_FIELDS
+        push_val!(fc, x)
+        emit!(fc.b, :struct_get, l.wtype, HEADER_FIELDS + findfirst(==(fieldname(T, i)), fs) - 1)
+        v = pop_val!(fc, FT)
+        # (a field that is not set, a reference: null, an UndefRefError as natively)
+        if only(layout(fc, fields_object_slot(FT)).leaves).type isa RefType
+            push_val!(fc, v); emit!(fc.b, :ref_is_null)
+            if!(fc.b); throw_error!(fc, Runtime.throw_undefref_error); end!(fc.b)
+        end
+        return v
     elseif T === Core.TypeName && fieldname(T, i) === :name
         push_val!(fc, x)
         emit!(fc.b, :struct_get, l.wtype, HEADER_FIELDS)
@@ -681,7 +693,7 @@ end
 function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     T = x.typ
     any(R -> T === R, OPAQUE_RUNTIME_TYPES) &&
-        unsupported("isdefined on a field of the runtime object type ", T, " (serialized with its header only)")
+        unsupported("isdefined on a field of the runtime object type ", T, " (serialized without all of its fields)")
     l = layout(fc, T)
     # (natively a field constructors cannot leave out is defined; one they may is defined
     # where its pointer, or an inline value's first pointer, is not null: `undef_leaf`)
