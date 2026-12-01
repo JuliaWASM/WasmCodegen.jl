@@ -230,17 +230,21 @@ rt_typeintersect(x::Int) = (typeintersect(x > 0 ? Vector{Int} : Vector, Abstract
     end
 end
 
-# a module never generates output (`jl_generating_output`): `Base.generating_output()` is false, and
-# `OncePerProcess`, which calls `__precompile__(false)` when it first runs, runs its initializer
-const RT_ONCE = Base.OncePerProcess{Int}(() -> 41)
-rt_once(i::Int) = (o = Base.OncePerProcess{Int}(() -> 40 + i); o() + o())
-rt_once_const(i::Int) = RT_ONCE() + i
+# a module never generates output (`jl_generating_output`): `Base.generating_output()` is false, so
+# `__precompile__(false)` returns and `OncePerProcess` runs its initializer, once. One that ran in
+# the build process is new in the module, as in a native image
+const RT_ONCE_SRC = Ref(17)
+const RT_ONCE = Base.OncePerProcess{Int}(() -> RT_ONCE_SRC[])
+RT_ONCE()
+rt_once(i::Int) = (n = Ref(0); o = Base.OncePerProcess{Int}(() -> (n[] += 1; 40 + i)); (o() + o(), n[]))
+rt_once_const(i::Int) = (RT_ONCE_SRC[] = i; (RT_ONCE(), RT_ONCE()))
 rt_generating_output() = Base.generating_output()
 rt_not_precompiling(i::Int) = (__precompile__(false); i)
 
 @testset "generating output" begin
     @wtest rt_once(2)
-    @wtest rt_once_const(1)
+    @test RT_ONCE() == 17
+    @test wasm_run(wcompile(rt_once_const, (Int,)), "rt_once_const", 5; rettype=Tuple{Int,Int}) == (5, 5)
     @wtest rt_generating_output()
     @wtest rt_not_precompiling(3)
 end

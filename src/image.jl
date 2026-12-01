@@ -167,6 +167,14 @@ function image_field(@nospecialize(x), i::Int)
     # (1.14 development builds before JuliaLang/julia#63886 still reset `const` fields)
     ismutabletype(T) && is_cpointer_type(fieldtype(T, i)) && (VERSION < v"1.13.3" || !isconst(T, i)) &&
         return reset_pointer(v)
+    # (a `OncePerProcess` that has run in the build process: as new, so its initializer runs in the
+    # module. Natively it asks for this itself, of an image, with `jl_set_precompile_field_replace`,
+    # which does nothing in a process that is not generating output, as the build is)
+    if x isa Base.OncePerProcess
+        name = fieldname(T, i)
+        name === :value && return nothing
+        name === :state && return Base.PerStateInitial
+    end
     return v
 end
 

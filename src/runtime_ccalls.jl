@@ -113,7 +113,7 @@ const FOREIGNCALL_HINTS = Pair{Regex,String}[
         "Libdl.dlopen/dlsym: there are no dynamic libraries in Wasm",
     r"^jl_(toplevel_eval|eval_string|load_$|load$|load_file_string|fl_parse|fl_lower|macroexpand|parse|lower|expand|method_def|declare_const|set_const|f_new_module|begin_new_module|end_new_module|module_import|module_using|eval_globalref)" =>
         "Core.eval/include_string/Meta.parse/macroexpand: evaluating or defining code at run time (the module is a closed world)",
-    r"^jl_(restore_|read_verify_header|match_cache_flags|cache_flags|generating_output|require_world|object_top_module|base_relative_to|is_file_tracked|write_compiler_output|create_system_image|init_restored_module|add_to_module_init_list)" =>
+    r"^jl_(restore_|read_verify_header|match_cache_flags|cache_flags|require_world|object_top_module|base_relative_to|is_file_tracked|write_compiler_output|create_system_image|init_restored_module|add_to_module_init_list)" =>
         "require/using/Base.compilecache at run time: package loading and precompilation",
     r"^jl_(compile_|add_codeinst_to_jit|get_JIT|get_libllvm|get_LLVM_VERSION|jit_total_bytes|dump_|get_llvmf_defn|extern_c|code_for_staged)" =>
         "code_llvm/code_native/precompile/@ccallable: code generation at run time",
