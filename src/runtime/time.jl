@@ -1,12 +1,12 @@
-# Time of day: `Libc.TimeVal()` from the host's real-time clock (WASI
-# `clock_time_get`), and `Libc.TmStruct(t)` (C's `localtime_r`) as UTC: WASI has no time zone,
+# Time of day: `Libc.TimeVal()` from the host's real-time clock (its `clock_now`,
+# as `time()`), and `Libc.TmStruct(t)` (C's `localtime_r`) as UTC: WASI has no time zone,
 # so local time is UTC (`Dates.now()` is `Dates.now(UTC)`). Methods the module compiles in
 # place of Base's (see `methods.jl`); natively Base's own (the local time zone). `strftime`,
 # `strptime` and `mktime` (C's) are not implemented (`Dates` formats and parses in Julia).
 
 module Time
 
-using ..Runtime: @wasm_method, WASI, Staging, wasi_check
+using ..Runtime: @wasm_method
 
 # (from the host's `clock_now`, which `time()` reads, as every host has it: a module for
 # JavaScript has no WASI clock; to the microsecond, as `jl_clock_now` is natively)
