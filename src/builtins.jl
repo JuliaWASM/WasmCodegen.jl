@@ -667,6 +667,12 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
         g = get(() -> get(Runtime.TYPE_FIELDS_DEFINED, key, nothing), Runtime.TYPE_FIELDS, key)
         g !== nothing && maybe_undef_field(K, i) && !isbitstype(fieldtype(K, i)) &&
             return call_runtime!(fc, Runtime.type_field_defined, CGVal[ghost(typeof(g), g), x])
+        # (of a type of the kind, `Type{Int}`: a field the kind always has, or that is stored inline)
+        if T !== K
+            maybe_undef_field(K, i) && !isbitstype(fieldtype(K, i)) &&
+                unsupported("isdefined of the field ", fieldname(K, i), " of a type object")
+            return const_value(fc, true)
+        end
     elseif T isa DataType && isconcretetype(T) && T !== Module
         # (no field of the type: natively false)
         1 <= i <= fieldcount(T) || return const_value(fc, false)
