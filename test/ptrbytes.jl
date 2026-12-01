@@ -312,9 +312,12 @@ sha_hashes(k::Int) = (s = repeat("abc", k); (hash(SHA.sha512(s)), hash(SHA.sha25
     end
 end
 
-# Libc.calloc: zeroed memory, as malloc's
+# Libc.calloc: zeroed memory of `n * size` bytes, as malloc's; a null pointer where the product overflows
 pb_calloc(i::Int) = (p = Libc.calloc(4, 8); z = unsafe_load(Ptr{Int}(p), 3); unsafe_store!(Ptr{Int}(p), i, 2);
-                     v = unsafe_load(Ptr{Int}(p), 2); Libc.free(p); (z, v))
+                     v = unsafe_load(Ptr{Int}(p), 2); unsafe_store!(Ptr{UInt8}(p), 0x7f, 32);
+                     last = unsafe_load(Ptr{UInt8}(p), 32); Libc.free(p); (z, v, last))
+pb_calloc_overflow(n::UInt) = Libc.calloc(n, 2) == C_NULL
 @testset "Libc.calloc" begin
     @wtest pb_calloc(5)
+    @wtest pb_calloc_overflow(typemax(UInt))
 end
