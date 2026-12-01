@@ -252,6 +252,14 @@ struct CovAddAs{T}; typ::Type{T}; end
 (a::CovAddAs)(x, y) = a.typ(x + y)
 const COV_ADDAS = CovAddAs(Int)
 amem_addas(i::Int) = (m = AtomicMemory{Int}(undef, 1); @atomic m[1] = i; (@atomic m[1] COV_ADDAS 3).second)
+# (a parametric type, and a callable with a field that is stored)
+struct CovAcc{T}; x::T; end
+CovAcc(a::CovAcc, i::Int) = CovAcc(a.x + i)
+amem_acc(i::Int) = (m = AtomicMemory{CovAcc{Int}}(undef, 1); @atomic m[1] = CovAcc(i); (@atomic m[1] CovAcc 3).second.x)
+struct CovScale; k::Int; end
+(s::CovScale)(x, y) = s.k * (x + y)
+const COV_SCALE = CovScale(5)
+amem_scale(i::Int) = (m = AtomicMemory{Int}(undef, 1); @atomic m[1] = i; (@atomic m[1] COV_SCALE 3).second)
 glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglobalonce!(@__MODULE__, :COV_G_ONCE, 0); (a, b, COV_G_ONCE))
 
 @testset "atomics on memory and globals" begin
@@ -268,6 +276,8 @@ glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglo
     @wtest mem_once_union(4)
     @wtest amem_ctor(4)
     @wtest amem_addas(4)
+    @wtest amem_acc(4)
+    @wtest amem_scale(4)
     # (compiled before the native run defines the global: the module's image has it undefined)
     c = wcompile(glob_once, (Int,))
     @test wasm_run(c, "glob_once", 4; rettype=Tuple{Bool,Bool,Int}) == (true, false, 4)
