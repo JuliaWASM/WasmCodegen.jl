@@ -281,6 +281,9 @@ odd_super(i::Int) = getfield(RT_ODD[i], :super) === Any
 # (of a value of an abstract type: no field of a type object)
 const RT_ABS = AbstractVector[[1], [2]]
 abs_isdefined(i::Int) = isdefined(RT_ABS[i], 1)
+dt_instance(i::Int) = isdefined(DataType[Int, Nothing, RWidget][i], :instance)
+const RT_ANYTYPES = Type[Base.unwrap_unionall(RPair{Int}), Int, Vector]
+type_isdefined(i::Int) = isdefined(RT_ANYTYPES[i], 4)
 dt_typeof_name(i::Int) = (x = RT_VALS[i]; (hash(String(nameof(typeof(x)))), fieldcount(typeof(x))))
 dt_typename(i::Int) = (tn = rdt(i).name; (pos(tn.module, RT_MODS), length(tn.names), hash(String(tn.name))))
 ua_fields(i::Int) = (U = RT_UAS[i]::UnionAll; (Base.unwrap_unionall(U) isa DataType, hash(String(U.var.name)), U.body isa UnionAll))
@@ -303,6 +306,11 @@ un_fields(i::Int) = (U = RT_UNS[i]::Union; (length(Base.uniontypes(U)), U.a === 
     # (the table's function itself, past the type's `getproperty`)
     @test getfield(WasmCodegen.Runtime.datatype_super(RWidget), :v) === Any
     @wtest abs_isdefined(1)
+    for i in 1:3
+        @wtest dt_instance(i)
+    end
+    # (of a type object of a kind not known: which field the index is of is not either)
+    @test_throws WasmCodegen.UnsupportedConstructs wcompile(type_isdefined, (Int,))
     for i in 1:7
         @wtest dt_fieldcount(i)
     end

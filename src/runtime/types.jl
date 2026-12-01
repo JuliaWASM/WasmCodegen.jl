@@ -788,6 +788,10 @@ const TYPE_FIELDS = Dict{Tuple{Any,Symbol},Any}(
     (DataType, :hash) => datatype_hash, (DataType, :flags) => datatype_flags,
     (UnionAll, :var) => unionall_var, (UnionAll, :body) => unionall_body,
     (Union, :a) => union_a, (Union, :b) => union_b)
+# (a field that is not read from a table, but whose `isdefined` is: a type's `instance`)
+const DEFINED_TYPE_FIELD = TypeField(nothing)
+datatype_instance_defined(@nospecialize(T)) = T isa DataType && isdefined(T, :instance) ? DEFINED_TYPE_FIELD : UNDEF_TYPE_FIELD
+const TYPE_FIELDS_DEFINED = Dict{Tuple{Any,Symbol},Any}((DataType, :instance) => datatype_instance_defined)
 "`getfield(T, f)` of a type object `T` known only at run time: `g` of `TYPE_FIELDS`, from its table."
 @inline read_type_field(g::F, @nospecialize(T)) where {F} = (map_type_value(g, T)::TypeField).v
 "`isdefined(T, f)` of a type object `T` known only at run time, as `read_type_field`."
