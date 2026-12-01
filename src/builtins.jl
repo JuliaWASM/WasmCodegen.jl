@@ -303,8 +303,9 @@ function get_field(fc::FnCtx, x::CGVal, i::Int)
         check_field_defined!(fc, T, i, v)
         return v
     elseif (T === Method && fieldname(T, i) in METHOD_FIELDS) ||
-           (T === Core.MethodInstance && fieldname(T, i) in METHOD_INSTANCE_FIELDS)
-        fs = T === Method ? METHOD_FIELDS : METHOD_INSTANCE_FIELDS
+           (T === Core.MethodInstance && fieldname(T, i) in METHOD_INSTANCE_FIELDS) ||
+           (T === Core.TypeName && fieldname(T, i) in TYPENAME_FIELDS)
+        fs = T === Method ? METHOD_FIELDS : T === Core.TypeName ? TYPENAME_FIELDS : METHOD_INSTANCE_FIELDS
         push_val!(fc, x)
         emit!(fc.b, :struct_get, l.wtype, HEADER_FIELDS + findfirst(==(fieldname(T, i)), fs) - 1)
         v = pop_val!(fc, FT)
@@ -314,10 +315,10 @@ function get_field(fc::FnCtx, x::CGVal, i::Int)
             if!(fc.b); throw_error!(fc, Runtime.throw_undefref_error); end!(fc.b)
         end
         return v
-    elseif T === Core.TypeName && fieldname(T, i) === :name
-        push_val!(fc, x)
-        emit!(fc.b, :struct_get, l.wtype, HEADER_FIELDS)
-        return pop_val!(fc, Symbol)
+    elseif (g = get(Runtime.TYPE_FIELDS, (T, fieldname(T, i)), nothing)) !== nothing
+        # a field of a type object known only at run time: from a table over the module's
+        # types (`Runtime.TYPE_FIELDS`)
+        return convert_repr(fc, call_runtime!(fc, Runtime.read_type_field, CGVal[ghost(typeof(g), g), x]), FT)
     elseif is_memory_type(T)
         name = fieldname(T, i)
         name === :ptr && return memory_ptr!(fc, x, FT)
@@ -637,6 +638,8 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
             emit!(fc.b, :i64_mul)
             return pop_val!(fc, Int)
         end
+        # (of a type object, the size of the type it is, not of a type object: from a table)
+        x.typ <: Type && return call_runtime!(fc, Runtime.type_sizeof, CGVal[x])
         isconcretetype(x.typ) && !is_memory_type(x.typ) && x.typ !== String &&
             return const_value(fc, Core.sizeof(x.typ))
         unsupported("sizeof of a value of type ", x.typ)
@@ -690,10 +693,37 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
     unsupported("the builtin ", f)
 end
 
+# the kinds of type objects
+const TYPE_KINDS = (DataType, UnionAll, Union)
+
 function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     T = x.typ
     any(R -> T === R, OPAQUE_RUNTIME_TYPES) &&
         unsupported("isdefined on a field of the runtime object type ", T, " (serialized without all of its fields)")
+    if T <: Type && T !== Union{}
+        # of a type object known only at run time: by its kind, from the table its field is read
+        # from (`get_field`)
+        k = findfirst(K -> T <: K, TYPE_KINDS)
+        if k === nothing
+            isconstant(x) && return const_value(fc, isdefined(constant_value(x), i))
+            unsupported("isdefined on a field of a type object of type ", T, " (not known to be a DataType, a UnionAll or a Union)")
+        end
+        K = TYPE_KINDS[k]
+        1 <= i <= fieldcount(K) || return const_value(fc, false)
+        key = (K, fieldname(K, i))
+        g = get(() -> get(Runtime.TYPE_FIELDS_DEFINED, key, nothing), Runtime.TYPE_FIELDS, key)
+        g !== nothing && maybe_undef_field(K, i) && !isbitstype(fieldtype(K, i)) &&
+            return call_runtime!(fc, Runtime.type_field_defined, CGVal[ghost(typeof(g), g), x])
+        # (of a type of the kind, `Type{Int}`: a field the kind always has, or that is stored inline)
+        if T !== K
+            maybe_undef_field(K, i) && !isbitstype(fieldtype(K, i)) &&
+                unsupported("isdefined of the field ", fieldname(K, i), " of a type object")
+            return const_value(fc, true)
+        end
+    elseif T isa DataType && isconcretetype(T) && T !== Module
+        # (no field of the type: natively false)
+        1 <= i <= fieldcount(T) || return const_value(fc, false)
+    end
     l = layout(fc, T)
     # (natively a field constructors cannot leave out is defined; one they may is defined
     # where its pointer, or an inline value's first pointer, is not null: `undef_leaf`)

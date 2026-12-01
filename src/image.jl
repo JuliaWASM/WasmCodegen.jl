@@ -424,13 +424,14 @@ function new_object_global!(img::Image, @nospecialize(x))
         return bytes_object_global!(img, x)
     elseif is_memory_type(T)
         return memory_global!(img, x)
-    elseif T === Core.TypeName || T === Module
+    elseif T === Core.TypeName
+        return fields_object_global!(img, x, typename_object_type!(ts), TYPENAME_FIELDS)
+    elseif T === Module
         st = named_object_type!(ts)
-        name = T === Module ? nameof(x) : x.name
+        name = nameof(x)
         init = Inst[Inst(:i32_const, typeid!(ts, T)), header_hash(img, x),
                     Inst(:global_get, object_global!(img, name)), Inst(:struct_new, st)]
-        g = add_global!(img.cgm.mod, (T === Module ? "jl_module_" : "jl_typename_") *
-                                     replace(string(name), r"[^A-Za-z0-9_]" => "_"),
+        g = add_global!(img.cgm.mod, "jl_module_" * replace(string(name), r"[^A-Za-z0-9_]" => "_"),
                         RefType(st, false), false, init)
         img.globals[x] = g
         return g
@@ -1042,7 +1043,7 @@ const OPAQUE_RUNTIME_TYPES = Any[Core.CodeInstance, Core.MethodInstance, Method,
 
 # a runtime object of the header and some of its fields (`fields`, each as `fields_object_slot`
 # of its declared type; null where it is not set), in the struct type `st`
-# (`method_object_type!`, `method_instance_type!`)
+# (`method_object_type!`, `method_instance_type!`, `typename_object_type!`)
 function fields_object_global!(img::Image, @nospecialize(x), st, fields)
     ts = types(img)
     init = Inst[Inst(:i32_const, typeid!(ts, typeof(x))), header_hash(img, x)]

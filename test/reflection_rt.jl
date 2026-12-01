@@ -244,4 +244,102 @@ set_many(i::Int) = (r = Ref(0);
     end
 end
 
+
+# the fields of type objects known only at run time (`T.name`, `T.parameters`, `T.super`, ... of a
+# DataType, UnionAll or Union; `Runtime.TYPE_FIELDS`), and of their TypeNames: what Base's reflection
+# reads of a type (`fieldcount`, `isconcretetype`, `supertype`, `nameof`, `parentmodule`, ...);
+# and `sizeof` of a type object, the size of the type it is
+struct RPt; x::Float64; y::Float64; end
+mutable struct RMut; a::Int; end
+const RT_DTS = Any[Int, Float64, RPt, Vector{Int}, Tuple{Int,Float64}, String, RMut, AbstractFloat, Signed]
+const RT_UAS = Any[Vector, Array, AbstractVector, Val]
+const RT_UNS = Any[Union{Int,Nothing}, Union{Float64,String,Missing}]
+const RT_VALS = Any[1, 2.0, RPt(1.0, 2.0), [1, 2], (1, 2.0), "s", RMut(1)]
+const RT_MODS = Module[Core, Base, ReflectionRT]
+rdt(i::Int) = RT_DTS[i]::DataType
+pos(x, v) = (for k in eachindex(v); v[k] === x && return k; end; 0)
+dt_preds(i::Int) = (T = rdt(i); (isconcretetype(T), isabstracttype(T), isbitstype(T), ismutabletype(T),
+                                 isstructtype(T), isprimitivetype(T)))
+dt_fields(i::Int) = (T = rdt(i); (hash(String(nameof(T))), length(T.parameters), pos(supertype(T), RT_DTS),
+                                  pos(T.super, Any[Signed, AbstractFloat, Any, DenseVector{Int}, Real]),
+                                  pos(parentmodule(T), RT_MODS)))
+dt_fieldcount(i::Int) = (T = rdt(i); (fieldcount(T), length(T.types)))
+# (of a type with no size, the native error: its message)
+dt_sizeof(i::Int) = try sizeof(rdt(i)) catch err; err isa ErrorException ? -length(err.msg::String) : 0 end
+# (of a type object of any kind)
+const RT_TYPES = Type[Int, Vector, Union{Int,Missing}, Union{}, String, RPt]
+type_sizeof(i::Int) = try sizeof(RT_TYPES[i]) catch err; err isa ErrorException ? -1 : -2 end
+# a field the type leaves undefined (the `types` of a type not instantiated), and one read past
+# a `getproperty` of the type's own
+struct RPair{A,B}; a::A; b::B; end
+struct RWidget end
+Base.getproperty(::Type{RWidget}, s::Symbol) = s === :super ? Signed : getfield(RWidget, s)
+const RT_ODD = DataType[Base.unwrap_unionall(RPair{Int}), RWidget, RPt]
+odd_types(i::Int) = (T = RT_ODD[i]; (isdefined(T, :types), isdefined(T, :name),
+                                     try length(getfield(T, :types)) catch err; err isa UndefRefError ? -1 : -2 end))
+odd_super(i::Int) = getfield(RT_ODD[i], :super) === Any
+# (of a value of an abstract type: no field of a type object)
+const RT_ABS = AbstractVector[[1], [2]]
+abs_isdefined(i::Int) = isdefined(RT_ABS[i], 1)
+dt_instance(i::Int) = isdefined(DataType[Int, Nothing, RWidget][i], :instance)
+dt_nofield(i::Int) = isdefined(rdt(i), Core.compilerbarrier(:const, fieldcount(DataType) + 1))
+# (of a struct, an index past its fields; of types all of one kind)
+struct_nofield(x::Int) = (isdefined(RPt(x, x), Core.compilerbarrier(:const, 3)), isdefined(RPt(x, x), Core.compilerbarrier(:const, 0)))
+const RT_ONEKIND = Union{Type{Int},Type{Nothing}}[Int, Nothing]
+onekind_isdefined(i::Int) = (isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 1)), isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 5)))
+const_isdefined(i::Int) = isdefined(Int, Core.compilerbarrier(:const, 1))
+# (a TypeName with fields that are not set)
+const RT_TNS = Core.TypeName[Int.name, ccall(:jl_new_typename_in, Any, (Any, Any, Cint, Cint), :RFresh, @__MODULE__, 0, 0)::Core.TypeName]
+tn_names(i::Int) = try length(getfield(RT_TNS[i], :names)) catch e; e isa UndefRefError ? -1 : -2 end
+const RT_ANYTYPES = Type[Base.unwrap_unionall(RPair{Int}), Int, Vector]
+type_isdefined(i::Int) = isdefined(RT_ANYTYPES[i], 4)
+dt_typeof_name(i::Int) = (x = RT_VALS[i]; (hash(String(nameof(typeof(x)))), fieldcount(typeof(x))))
+dt_typename(i::Int) = (tn = rdt(i).name; (pos(tn.module, RT_MODS), length(tn.names), hash(String(tn.name))))
+ua_fields(i::Int) = (U = RT_UAS[i]::UnionAll; (Base.unwrap_unionall(U) isa DataType, hash(String(U.var.name)), U.body isa UnionAll))
+un_fields(i::Int) = (U = RT_UNS[i]::Union; (length(Base.uniontypes(U)), U.a === Nothing || U.a === Float64))
+@testset "fields of type objects known only at run time" begin
+    for i in eachindex(RT_DTS)
+        @wtest dt_preds(i)
+        @wtest dt_fields(i)
+        @wtest dt_typename(i)
+        @wtest dt_sizeof(i)
+    end
+    for i in eachindex(RT_TYPES)
+        @wtest type_sizeof(i)
+    end
+    @test !isdefined(RT_ODD[1], :types)
+    for i in eachindex(RT_ODD)
+        @wtest odd_types(i)
+        @wtest odd_super(i)
+    end
+    # (the table's function itself, past the type's `getproperty`)
+    @test getfield(WasmCodegen.Runtime.datatype_super(RWidget), :v) === Any
+    @wtest abs_isdefined(1)
+    for i in 1:3
+        @wtest dt_instance(i)
+    end
+    @wtest dt_nofield(1)
+    @wtest struct_nofield(1)
+    @test tn_names(2) == -1
+    @wtest tn_names(1)
+    @wtest tn_names(2)
+    @wtest const_isdefined(1)
+    @wtest onekind_isdefined(1)
+    @wtest onekind_isdefined(2)
+    # (of a type object of a kind not known: which field the index is of is not either)
+    @test_throws WasmCodegen.UnsupportedConstructs wcompile(type_isdefined, (Int,))
+    for i in 1:7
+        @wtest dt_fieldcount(i)
+    end
+    for i in eachindex(RT_VALS)
+        @wtest dt_typeof_name(i)
+    end
+    for i in eachindex(RT_UAS)
+        @wtest ua_fields(i)
+    end
+    for i in eachindex(RT_UNS)
+        @wtest un_fields(i)
+    end
+end
+
 end

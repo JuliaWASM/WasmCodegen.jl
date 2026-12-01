@@ -263,7 +263,8 @@ function compute_layout(ts::Types, @nospecialize(T))
     # concrete type, but its values are inline all the same
     is_inline_tuple(T) && return immutable_layout(ts, T)
     is_vararg_tuple(T) && return tuple_array_layout(ts, T, vararg_eltype(T))
-    (T === Core.TypeName || T === Module) && return boxed_layout(ts, T, named_object_type!(ts))
+    T === Module && return boxed_layout(ts, T, named_object_type!(ts))
+    T === Core.TypeName && return boxed_layout(ts, T, typename_object_type!(ts))
     T === Method && return boxed_layout(ts, T, method_object_type!(ts))
     T === Core.MethodInstance && return boxed_layout(ts, T, method_instance_type!(ts))
     # a SimpleVector (a type's parameters): its elements in an array, as a large tuple's
@@ -489,8 +490,8 @@ end
 """
     named_object_type!(ts) -> TypeRef
 
-The Wasm struct type of `Core.TypeName` and `Module` objects: the header and the name (a
-Symbol), what code reads of them at run time (to print a type's or a module's name).
+The Wasm struct type of `Module` objects: the header and the name (a Symbol), what code reads
+of one at run time (to print a module's name).
 """
 function named_object_type!(ts::Types)
     get!(ts.boxes, :typename) do
@@ -541,6 +542,18 @@ The Wasm struct type of `Core.MethodInstance` objects: the header, `def` (a `Met
 """
 method_instance_type!(ts::Types) =
     fields_object_type!(ts, :methodinstance, Core.MethodInstance, METHOD_INSTANCE_FIELDS)
+
+"The fields of `Core.TypeName` objects that `typename_object_type!` holds, in its order."
+const TYPENAME_FIELDS = (:name, :module, :singletonname, :names, :wrapper, :n_uninitialized, :flags, :max_methods)
+
+"""
+    typename_object_type!(ts) -> TypeRef
+
+The Wasm struct type of `Core.TypeName` objects: the header, the name (first, as a `Module`'s,
+`named_object_type!`), and the fields reflection reads of a type's name at run time
+(`TYPENAME_FIELDS`: `parentmodule`, `fieldnames`, `ismutabletype`, `fieldcount`, ...).
+"""
+typename_object_type!(ts::Types) = fields_object_type!(ts, :typenameobject, Core.TypeName, TYPENAME_FIELDS)
 
 "The field of the array of the objects of `Memory`, `String` and `Symbol`."
 const DATA_FIELD = HEADER_FIELDS
