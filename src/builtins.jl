@@ -651,7 +651,7 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     any(R -> T === R, OPAQUE_RUNTIME_TYPES) &&
         unsupported("isdefined on a field of the runtime object type ", T, " (serialized with its header only)")
     # (of a type object known only at run time: from the table its field is read from, `get_field`)
-    g = get(Runtime.TYPE_FIELDS, (T, fieldname(T, i)), nothing)
+    g = T isa DataType && isconcretetype(T) ? get(Runtime.TYPE_FIELDS, (T, fieldname(T, i)), nothing) : nothing
     g !== nothing && maybe_undef_field(T, i) && !isbitstype(fieldtype(T, i)) &&
         return call_runtime!(fc, Runtime.type_field_defined, CGVal[ghost(typeof(g), g), x])
     l = layout(fc, T)

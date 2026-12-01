@@ -767,9 +767,10 @@ mutable struct TypeField   # (mutable: an object of the image; never mutated)
     TypeField() = new()
     TypeField(@nospecialize(v)) = new(v)
 end
+const UNDEF_TYPE_FIELD = TypeField()
 # (`getfield`: a type may have a `getproperty` of its own)
 type_field(@nospecialize(T), @nospecialize(K), name::Symbol) =
-    T isa K && isdefined(T, name) ? TypeField(getfield(T, name)) : TypeField()
+    T isa K && isdefined(T, name) ? TypeField(getfield(T, name)) : UNDEF_TYPE_FIELD
 datatype_name(@nospecialize(T)) = type_field(T, DataType, :name)
 datatype_super(@nospecialize(T)) = type_field(T, DataType, :super)
 datatype_parameters(@nospecialize(T)) = type_field(T, DataType, :parameters)
