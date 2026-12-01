@@ -500,6 +500,30 @@ function named_object_type!(ts::Types)
     end
 end
 
+"The fields of `Method` objects that `method_object_type!` holds, in its order."
+const METHOD_FIELDS = (:name, :module, :file, :line, :sig, :nargs, :nkw, :isva, :nospecialize)
+
+"The fields of `Core.MethodInstance` objects that `method_instance_type!` holds, in its order."
+const METHOD_INSTANCE_FIELDS = (:def, :specTypes)
+
+"""
+The type a field of declared type `FT` is stored as in a runtime object of some of its fields
+(`fields_object_type!`): its own if concrete (a number, a `Symbol`), a reference to any object
+otherwise.
+"""
+fields_object_slot(@nospecialize(FT)) = isconcretetype(FT) ? FT : Any
+
+# the Wasm struct type of the runtime objects of type `T` with the header and the fields `fields`
+function fields_object_type!(ts::Types, key::Symbol, @nospecialize(T), fields)
+    get!(ts.boxes, key) do
+        fts = FieldType[FieldType(I32, false), FieldType(I32, true)]
+        for f in fields
+            push!(fts, FieldType(only(layout(ts, fields_object_slot(fieldtype(T, f))).leaves).type, false))
+        end
+        add_type!(ts.mod, StructType(fts); final=true, super=ts.jlvalue)
+    end
+end
+
 """
     method_object_type!(ts) -> TypeRef
 
@@ -507,19 +531,7 @@ The Wasm struct type of `Method` objects: the header and the fields of `METHOD_F
 program reads of a method it holds (`which`'s result built at compile time, a build record,
 `functionloc`); the method's tables and code are not in the module.
 """
-function method_object_type!(ts::Types)
-    get!(ts.boxes, :methodobject) do
-        ref(T) = FieldType(layout(ts, T).leaves[1].type, false)
-        add_type!(ts.mod, StructType([FieldType(I32, false), FieldType(I32, true),
-                                       ref(Symbol), ref(Module), ref(Symbol), FieldType(I32, false),
-                                       ref(Any), FieldType(I32, false), FieldType(I32, false),
-                                       FieldType(I32, false), FieldType(I32, false)]);
-                  final=true, super=ts.jlvalue)
-    end
-end
-
-"The fields of `Method` objects that `method_object_type!` holds, in its order."
-const METHOD_FIELDS = (:name, :module, :file, :line, :sig, :nargs, :nkw, :isva, :nospecialize)
+method_object_type!(ts::Types) = fields_object_type!(ts, :methodobject, Method, METHOD_FIELDS)
 
 """
     method_instance_type!(ts) -> TypeRef
@@ -527,16 +539,8 @@ const METHOD_FIELDS = (:name, :module, :file, :line, :sig, :nargs, :nkw, :isva, 
 The Wasm struct type of `Core.MethodInstance` objects: the header, `def` (a `Method` or a
 `Module`) and `specTypes`.
 """
-function method_instance_type!(ts::Types)
-    get!(ts.boxes, :methodinstance) do
-        ref(T) = FieldType(layout(ts, T).leaves[1].type, false)
-        add_type!(ts.mod, StructType([FieldType(I32, false), FieldType(I32, true), ref(Any), ref(Any)]);
-                  final=true, super=ts.jlvalue)
-    end
-end
-
-"The fields of `Core.MethodInstance` objects that `method_instance_type!` holds, in its order."
-const METHOD_INSTANCE_FIELDS = (:def, :specTypes)
+method_instance_type!(ts::Types) =
+    fields_object_type!(ts, :methodinstance, Core.MethodInstance, METHOD_INSTANCE_FIELDS)
 
 "The field of the array of the objects of `Memory`, `String` and `Symbol`."
 const DATA_FIELD = HEADER_FIELDS

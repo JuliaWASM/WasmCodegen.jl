@@ -359,20 +359,30 @@ end
 # file, line, sig, nargs, isva; def, specTypes), as of the build
 module HoldsMethods
     f(x::Int) = x + 1
-    f(x::Float64) = x * 2
+    f(x::Float64, y::Float64; scale=2) = x * y * scale
+    g(@nospecialize(x), ys...) = 1
     f(0)
     const M = Ref{Method}(which(f, (Int,)))
-    const MS = collect(methods(f))
+    const MS = Method[which(f, (Int,)), which(f, (Float64, Float64)), which(g, (Int, Int))]
     const MI = first(Base.method_instances(f, Tuple{Int}, Base.get_world_counter()))
+    # (a MethodInstance whose `specTypes` is not set, and one of a `specTypes` that is not a type)
+    const UNSET = (mi = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ()); mi.def = HoldsMethods; Ref{Any}(mi))
+    const ODD = (mi = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ()); mi.def = HoldsMethods; mi.specTypes = 17; mi)
     method_fields(x::Float64) = (m = M[]; (hash(String(m.name)), m.module === HoldsMethods, hash(String(m.file)),
                                            Int(m.line), Int(m.nargs), m.isva, m.sig === Tuple{typeof(f),Int}))
-    nargs(i::Int) = Int(MS[i].nargs)
+    numbers(i::Int) = (m = MS[i]; (Int(m.nargs), Int(m.nkw), m.isva, Int(m.nospecialize), Int(m.line)))
     mi_fields(x::Float64) = (MI.specTypes === Tuple{typeof(f),Int}, MI.def === M[])
+    unset(i::Int) = (mi = UNSET[]::Core.MethodInstance; (mi.def === HoldsMethods, try mi.specTypes; 1 catch e; e isa UndefRefError ? 2 : 3 end))
+    odd(i::Int) = ODD.specTypes === 17
 end
 
 @testset "fields of Methods and MethodInstances held by the image" begin
     @wtest HoldsMethods.method_fields(1.0)
-    @wtest HoldsMethods.nargs(1)
-    @wtest HoldsMethods.nargs(2)
+    @test length(unique(HoldsMethods.numbers.(1:3))) == 3
+    for i in 1:3
+        @wtest HoldsMethods.numbers(i)
+    end
     @wtest HoldsMethods.mi_fields(1.0)
+    @wtest HoldsMethods.unset(1)
+    @wtest HoldsMethods.odd(1)
 end

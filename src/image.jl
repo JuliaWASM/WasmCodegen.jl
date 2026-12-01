@@ -1028,17 +1028,23 @@ function trap_function!(cgm::CGModule, info)
 end
 
 # runtime objects serialized with their header only (modules are named objects, above): a
-# `GlobalRef`'s binding too (whose `globalref` refers back to it)
+# `GlobalRef`'s binding too (whose `globalref` refers back to it). A `Method` and a
+# `MethodInstance` have some of their fields besides (`fields_object_global!`)
 const OPAQUE_RUNTIME_TYPES = Any[Core.CodeInstance, Core.MethodInstance, Method, Core.Binding]
 
-# a runtime object of the header and some of its fields (`fields`: references, or numbers in an
-# i32), in the struct type `st` (`method_object_type!`, `method_instance_type!`)
+# a runtime object of the header and some of its fields (`fields`, each as `fields_object_slot`
+# of its declared type; null where it is not set), in the struct type `st`
+# (`method_object_type!`, `method_instance_type!`)
 function fields_object_global!(img::Image, @nospecialize(x), st, fields)
     ts = types(img)
     init = Inst[Inst(:i32_const, typeid!(ts, typeof(x))), header_hash(img, x)]
     for f in fields
-        v = getfield(x, f)
-        push!(init, v isa Union{Integer,Bool} ? Inst(:i32_const, Int32(v)) : Inst(:global_get, object_global!(img, v)))
+        S = fields_object_slot(fieldtype(typeof(x), f))
+        if isdefined(x, f)
+            append!(init, const_leaves(img, getfield(x, f), S))
+        else
+            push!(init, default_inst(only(layout(ts, S).leaves).type))
+        end
     end
     push!(init, Inst(:struct_new, st))
     g = add_global!(img.cgm.mod, global_name(img, x), RefType(st, false), false, init)
