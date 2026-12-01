@@ -95,40 +95,82 @@ function field_index(@nospecialize(T), f)
     return Int(f)
 end
 
+# the atomic builtins: the kind of location they are of, and the operation
+const ATOMIC_BUILTINS = IdDict{Any,Tuple{Symbol,Symbol}}()
+for (kind, names) in ((:field, (:swapfield!, :modifyfield!, :replacefield!, :setfieldonce!)),
+                      (:memory, (:memoryrefswap!, :memoryrefmodify!, :memoryrefreplace!, :memoryrefsetonce!)),
+                      (:global, (:swapglobal!, :modifyglobal!, :replaceglobal!, :setglobalonce!))),
+    (op, name) in zip((:swap, :modify, :replace, :setonce), names)
+    isdefined(Core, name) && (ATOMIC_BUILTINS[getfield(Core, name)] = (kind, op))
+end
+
 """
 The atomic operations on a field (`swapfield!`, `modifyfield!`, `replacefield!`,
-`setfieldonce!`): with one thread, the reads and writes they are, in order (orderings do not
-matter).
+`setfieldonce!`), on a memory's element (`memoryrefswap!`, `memoryrefmodify!`,
+`memoryrefreplace!`, `memoryrefsetonce!`, of `@atomic m[i] ...` on an `AtomicMemory`) and on a
+global of a binding known at compile time (`swapglobal!`, `modifyglobal!`, `replaceglobal!`,
+`setglobalonce!`): with one thread, the reads and writes they are, in order (orderings do not
+matter, and are not checked).
 """
-function emit_atomic_field!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecialize(typ))
-    x, idx = args[1]::CGVal, args[2]::CGVal
-    isconstant(idx) || unsupported(f, " of a field not known at compile time")
-    i = field_index(x.typ, constant_value(idx))
-    if f === Core.swapfield!
-        old = get_field(fc, x, i)
-        set_field!(fc, x, i, args[3])
+function emit_atomic!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecialize(typ))
+    kind, op = ATOMIC_BUILTINS[f]
+    # the location: how it is read, written, and whether it is set; and the operands after it
+    if kind === :field
+        x, idx = args[1]::CGVal, args[2]::CGVal
+        isconstant(idx) || unsupported(f, " of a field not known at compile time")
+        i = field_index(x.typ, constant_value(idx))
+        get = () -> get_field(fc, x, i)
+        set! = v -> set_field!(fc, x, i, v)
+        isset = () -> emit_isdefined!(fc, x, i)
+        vals = args[3:end]
+    elseif kind === :memory
+        r = args[1]::CGVal
+        E = ref_eltype(r.typ)
+        # (an element of a union of isbits types is natively a reference in an atomic memory, unset
+        # in a new one; here it is stored as in any memory, where it is always set: `zero_defined`)
+        op === :setonce && E isa Union && zero_defined(E) && (r.typ::DataType).parameters[1] === :atomic &&
+            unsupported(f, " of an element of the union type ", E, " (as in any memory here: whether it is set cannot be told)")
+        get = () -> outlined_memoryrefget!(fc, r, args[end], E)
+        set! = v -> outlined_memoryrefset!(fc, r, v, args[end])
+        isset = () -> outlined_isassigned!(fc, r, args[end])
+        vals = args[2:end]
+    else
+        m, s = args[1], args[2]
+        (m isa CGVal && s isa CGVal && isconstant(m) && isconstant(s)) ||
+            unsupported(f, " of a binding not known at compile time")
+        ref = GlobalRef(constant_value(m), constant_value(s))
+        get = () -> operand(fc, ref)
+        set! = v -> set_global_var!(fc, ref, v)
+        isset = () -> isdefined_global!(fc, ref)
+        vals = args[3:end]
+    end
+    if op === :swap
+        old = get()
+        set!(vals[1])
         return old
-    elseif f === Core.modifyfield!
-        op, v = args[3]::CGVal, args[4]::CGVal
-        isconstant(op) || unsupported("modifyfield! of a function not known at compile time")
-        old = get_field(fc, x, i)
-        new = call_runtime!(fc, constant_value(op), CGVal[old, v])
-        set_field!(fc, x, i, new)
+    elseif op === :modify
+        fn, v = vals[1]::CGVal, vals[2]::CGVal
+        isconstant(fn) || unsupported(f, " of a function not known at compile time")
+        old = get()
+        # (called with the value it is: a callable object's fields, a type's object)
+        info = runtime_function!(fc.cgm, constant_value(fn), (old.typ, v.typ))
+        new = emit_call_info!(fc, info, CGVal[fn, old, v])
+        new.kind === Bottom && return new
+        set!(new)
         return emit_new!(fc, typ, CGVal[old, new])
-    elseif f === Core.replacefield!
-        old = get_field(fc, x, i)
-        success = emit_egal!(fc, old, args[3])
+    elseif op === :replace
+        old = get()
+        success = emit_egal!(fc, old, vals[1])
         push_val!(fc, success)
-        if!(fc.b); set_field!(fc, x, i, args[4]); end!(fc.b)
+        if!(fc.b); set!(vals[2]); end!(fc.b)
         return emit_new!(fc, typ, CGVal[old, success])
     else
-        # setfieldonce!: set if undefined
-        undef = emit_isdefined!(fc, x, i)
-        push_val!(fc, undef); emit!(fc.b, :i32_eqz)
-        r = new_local!(fc, I32)
-        emit!(fc.b, :local_tee, r)
-        if!(fc.b); set_field!(fc, x, i, args[3]); end!(fc.b)
-        emit!(fc.b, :local_get, r)
+        # set if it is not
+        push_val!(fc, isset()); emit!(fc.b, :i32_eqz)
+        k = new_local!(fc, I32)
+        emit!(fc.b, :local_tee, k)
+        if!(fc.b); set!(vals[1]); end!(fc.b)
+        emit!(fc.b, :local_get, k)
         return pop_val!(fc, Bool)
     end
 end
@@ -259,6 +301,18 @@ function get_field(fc::FnCtx, x::CGVal, i::Int)
         end
         v = pop_val!(fc, FT)
         check_field_defined!(fc, T, i, v)
+        return v
+    elseif (T === Method && fieldname(T, i) in METHOD_FIELDS) ||
+           (T === Core.MethodInstance && fieldname(T, i) in METHOD_INSTANCE_FIELDS)
+        fs = T === Method ? METHOD_FIELDS : METHOD_INSTANCE_FIELDS
+        push_val!(fc, x)
+        emit!(fc.b, :struct_get, l.wtype, HEADER_FIELDS + findfirst(==(fieldname(T, i)), fs) - 1)
+        v = pop_val!(fc, FT)
+        # (a field that is not set, a reference: null, an UndefRefError as natively)
+        if only(layout(fc, fields_object_slot(FT)).leaves).type isa RefType
+            push_val!(fc, v); emit!(fc.b, :ref_is_null)
+            if!(fc.b); throw_error!(fc, Runtime.throw_undefref_error); end!(fc.b)
+        end
         return v
     elseif T === Core.TypeName && fieldname(T, i) in TYPENAME_FIELDS
         push_val!(fc, x)
@@ -494,9 +548,8 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
             return throw_error!(fc, Runtime.throw_bounds_error, () -> convert_repr(fc, x, Any), idx)
         end
         return checked_set_field!(fc, x, k, v, atomic)
-    elseif f === Core.swapfield! || f === Core.modifyfield! || f === Core.replacefield! ||
-           (isdefined(Core, :setfieldonce!) && f === Core.setfieldonce!)
-        return emit_atomic_field!(fc, f, args, typ)
+    elseif haskey(ATOMIC_BUILTINS, f)
+        return emit_atomic!(fc, f, args, typ)
     elseif f === Core.isdefined
         x, idx = args[1], args[2]
         if bad_field_index(idx.typ)
@@ -542,10 +595,7 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         end
         return convert_repr(fc, args[1], typ)
     elseif f === Core.typeof
-        x = args[1]::CGVal
-        isconcretetype(x.typ) && return const_value(fc, x.typ)
-        x.typ isa Union && all(isconcretetype, Base.uniontypes(x.typ)) && return typeof_union!(fc, x, typ)
-        return typeof_any!(fc, x, typ)
+        return emit_typeof!(fc, args[1]::CGVal, typ)
     elseif f === Core.tuple
         return make_tuple(fc, typ, CGVal[a for a in args])
     elseif f === Core.ifelse
@@ -652,7 +702,7 @@ const TYPE_KINDS = (DataType, UnionAll, Union)
 function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     T = x.typ
     any(R -> T === R, OPAQUE_RUNTIME_TYPES) &&
-        unsupported("isdefined on a field of the runtime object type ", T, " (serialized with its header only)")
+        unsupported("isdefined on a field of the runtime object type ", T, " (serialized without all of its fields)")
     if T <: Type && T !== Union{}
         # of a type object known only at run time: by its kind, from the table its field is read
         # from (`get_field`)
@@ -704,14 +754,27 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     return pop_val!(fc, Bool)
 end
 
+"`typeof(x)`: a constant of a concrete type, one of a union's, or from the table of `typeof`."
+function emit_typeof!(fc::FnCtx, x::CGVal, @nospecialize(typ))
+    isconcretetype(x.typ) && return const_value(fc, x.typ)
+    x.typ isa Union && all(isconcretetype, Base.uniontypes(x.typ)) && return typeof_union!(fc, x, typ)
+    return typeof_any!(fc, x, typ)
+end
+
 """
-`x isa t` of a type `t` not known at compile time, but one of a few (of static type
-`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is): of the one it is.
+`x isa t` of a type `t` not known at compile time. One of a few (of static type
+`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is): of the one it is. Any
+other type object (`T::DataType`), and a value that is not a type, for which `x isa T` is
+`typeof(x) <: T` (for a type, it is also `Type{x} <: T`): from the tables of `typeof` and of
+subtyping.
 """
 function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
-    all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts) && !isempty(Ts) ||
-        unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
+    if isempty(Ts) || !all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts)
+        t.typ <: Type && typeintersect(x.typ, Type) === Union{} ||
+            unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
+        return emit_subtype!(fc, emit_typeof!(fc, x, DataType), t)
+    end
     r = new_local!(fc, I32)
     emit!(fc.b, :i32_const, 0); emit!(fc.b, :local_set, r)
     for S in Ts

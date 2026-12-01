@@ -111,6 +111,7 @@ const WASI_ENOTSUP = Errno.wasi(:ENOTSUP)
 const WASI_ENOTCAPABLE = Errno.wasi(:ENOTCAPABLE)
 const EBADF = Errno.guest_errno(WASI_EBADF)
 const EINVAL = Errno.guest_errno(Errno.wasi(:EINVAL))
+const ENOMEM = Errno.guest_errno(Errno.wasi(:ENOMEM))
 
 "The errno of a host without file modes (ENOSYS)."
 const NO_MODES = WASI_ENOSYS
@@ -583,9 +584,25 @@ stat_ctime(b::Ptr{UInt8}) = reinterpret(Float64, load_le(b, 72, 8))
 
 ## simple operations (libuv's synchronous requests: `loop` and `req` are not used)
 
-"`malloc(n)`: `n` bytes of a new object (a pointer with an owner); `free` does nothing."
-malloc(n::UInt) = Ptr{Cvoid}(pointer(Memory{UInt8}(undef, max(Int(n), 1))))
+"The most bytes of a `Memory{UInt8}` (the length of a Wasm array is an i32)."
+const MAX_MALLOC = UInt(typemax(Int32))
+"""
+`malloc(n)`: `n` bytes of a new object (a pointer with an owner), or a null pointer with errno
+ENOMEM where a `Memory` cannot have as many; `free` does nothing.
+"""
+function malloc(n::UInt)
+    n > MAX_MALLOC && (set_errno(ENOMEM); return C_NULL)
+    return Ptr{Cvoid}(pointer(Memory{UInt8}(undef, max(Int(n), 1))))
+end
 free(p::Ptr{Cvoid}) = nothing
+# (`Libc.calloc`: as `malloc`, zeroed; a null pointer where `n * size` overflows too, as C's)
+function calloc(n::UInt, size::UInt)
+    total, overflow = Base.Checked.mul_with_overflow(n, size)
+    (overflow || total > MAX_MALLOC) && (set_errno(ENOMEM); return C_NULL)
+    m = Memory{UInt8}(undef, max(Int(total), 1))
+    fill!(m, 0x00)
+    return Ptr{Cvoid}(pointer(m))
+end
 req_cleanup(req::Ptr{Cvoid}) = nothing
 
 # the permission bits (and setuid/setgid/sticky) of the absolute path `path` (that exists,

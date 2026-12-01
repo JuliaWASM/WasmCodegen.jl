@@ -354,3 +354,47 @@ end
     @test wasm_run(WasmCodegen.compile(S.read_holder, (); config = WasmCodegen.Config(shell_first_mutables = true)),
                    "read_holder"; rettype = UInt) == 0
 end
+
+# the fields a program reads of the Methods and MethodInstances the image holds (name, module,
+# file, line, sig, nargs, isva; def, specTypes), as of the build
+module HoldsMethods
+    f(x::Int) = x + 1
+    f(x::Float64, y::Float64; scale=2) = x * y * scale
+    g(@nospecialize(x), ys...) = 1
+    f(0)
+    const M = Ref{Method}(which(f, (Int,)))
+    # (the last is the body of `f`'s method with a keyword argument: the one with `nkw` of 1)
+    const MS = Method[which(f, (Int,)), which(f, (Float64, Float64)), which(g, (Int, Int)),
+                      only(methods(Base.bodyfunction(which(f, (Float64, Float64)))))]
+    const MI = first(Base.method_instances(f, Tuple{Int}, Base.get_world_counter()))
+    # (a MethodInstance whose `specTypes` is not set, and one of a `specTypes` that is not a type)
+    const UNSET = (mi = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ()); mi.def = HoldsMethods; Ref{Any}(mi))
+    const ODD = (mi = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ()); mi.def = HoldsMethods; mi.specTypes = 17; mi)
+    method_fields(x::Float64) = (m = M[]; (hash(String(m.name)), m.module === HoldsMethods, hash(String(m.file)),
+                                           Int(m.line), Int(m.nargs), m.isva, m.sig === Tuple{typeof(f),Int}))
+    numbers(i::Int) = (m = MS[i]; (Int(m.nargs), Int(m.nkw), m.isva, Int(m.nospecialize), Int(m.line)))
+    mi_fields(x::Float64) = (MI.specTypes === Tuple{typeof(f),Int}, MI.def === M[])
+    # (read as a field of any object: natively code that knows the object's type takes the field for set)
+    unset(i::Int) = (mi = UNSET[]; (getfield(mi, :def) === HoldsMethods, try getfield(mi, :specTypes) === nothing ? 1 : 0 catch e; e isa UndefRefError ? 2 : 3 end))
+    # (a Method whose `name` is not set, and a MethodInstance whose `specTypes` refers back to it)
+    const UNNAMED = Ref{Any}(ccall(:jl_new_method_uninit, Ref{Method}, (Any,), HoldsMethods))
+    unnamed(i::Int) = try getfield(UNNAMED[], :name) === :f ? 1 : 0 catch e; e isa UndefRefError ? 2 : 3 end
+    const CYCLE = (mi = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ()); mi.def = HoldsMethods; mi.specTypes = (mi,); mi)
+    cycle(i::Int) = (CYCLE.specTypes::Tuple{Core.MethodInstance})[1] === CYCLE
+    odd(i::Int) = ODD.specTypes === 17
+end
+
+@testset "fields of Methods and MethodInstances held by the image" begin
+    @wtest HoldsMethods.method_fields(1.0)
+    @test length(unique(HoldsMethods.numbers.(1:4))) == 4 && HoldsMethods.numbers(4)[2] == 1
+    for i in 1:4
+        @wtest HoldsMethods.numbers(i)
+    end
+    @wtest HoldsMethods.mi_fields(1.0)
+    @test HoldsMethods.unset(1) == (true, 2)
+    @wtest HoldsMethods.unset(1)
+    @test HoldsMethods.unnamed(1) == 2
+    @wtest HoldsMethods.unnamed(1)
+    @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(HoldsMethods.cycle, (Int,))
+    @wtest HoldsMethods.odd(1)
+end

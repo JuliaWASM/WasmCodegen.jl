@@ -167,6 +167,14 @@ function image_field(@nospecialize(x), i::Int)
     # (1.14 development builds before JuliaLang/julia#63886 still reset `const` fields)
     ismutabletype(T) && is_cpointer_type(fieldtype(T, i)) && (VERSION < v"1.13.3" || !isconst(T, i)) &&
         return reset_pointer(v)
+    # (a `OncePerProcess` that has run in the build process: as new, so its initializer runs in the
+    # module. Natively it asks for this itself, of an image, with `jl_set_precompile_field_replace`,
+    # which does nothing in a process that is not generating output, as the build is)
+    if x isa Base.OncePerProcess
+        name = fieldname(T, i)
+        name === :value && return nothing
+        name === :state && return Base.PerStateInitial
+    end
     return v
 end
 
@@ -417,7 +425,7 @@ function new_object_global!(img::Image, @nospecialize(x))
     elseif is_memory_type(T)
         return memory_global!(img, x)
     elseif T === Core.TypeName
-        return typename_object_global!(img, x)
+        return fields_object_global!(img, x, typename_object_type!(ts), TYPENAME_FIELDS)
     elseif T === Module
         st = named_object_type!(ts)
         name = T === Module ? nameof(x) : x.name
@@ -430,6 +438,10 @@ function new_object_global!(img::Image, @nospecialize(x))
         return g
     elseif T === Core.SimpleVector
         return tuple_array_global!(img, x, l)
+    elseif T === Method
+        return fields_object_global!(img, x, method_object_type!(ts), METHOD_FIELDS)
+    elseif T === Core.MethodInstance
+        return fields_object_global!(img, x, method_instance_type!(ts), METHOD_INSTANCE_FIELDS)
     elseif any(R -> T === R, OPAQUE_RUNTIME_TYPES)
         # an object the program holds but does not read (a CodeInstance kept in a build
         # record): the header only, so that `===` and `typeof` work; a field read of it is
@@ -1026,22 +1038,38 @@ function trap_function!(cgm::CGModule, info)
 end
 
 # runtime objects serialized with their header only (modules are named objects, above): a
-# `GlobalRef`'s binding too (whose `globalref` refers back to it)
+# `GlobalRef`'s binding too (whose `globalref` refers back to it). A `Method` and a
+# `MethodInstance` have some of their fields besides (`fields_object_global!`)
 const OPAQUE_RUNTIME_TYPES = Any[Core.CodeInstance, Core.MethodInstance, Method, Core.Binding]
 
-# a TypeName: the header and the fields of `TYPENAME_FIELDS` (see `typename_object_type!`)
-function typename_object_global!(img::Image, tn::Core.TypeName)
+# a runtime object of the header and some of its fields (`fields`, each as `fields_object_slot`
+# of its declared type; null where it is not set), in the struct type `st`
+# (`method_object_type!`, `method_instance_type!`, `typename_object_type!`)
+function fields_object_global!(img::Image, @nospecialize(x), st, fields)
     ts = types(img)
-    st = typename_object_type!(ts)
-    init = Inst[Inst(:i32_const, typeid!(ts, Core.TypeName)), header_hash(img, tn)]
-    for f in TYPENAME_FIELDS
-        v = getfield(tn, f)
-        push!(init, v isa Integer ? Inst(:i32_const, Int32(v)) : Inst(:global_get, object_global!(img, v)))
+    init = Inst[Inst(:i32_const, typeid!(ts, typeof(x))), header_hash(img, x)]
+    T = typeof(x)
+    # (a field that refers back to `x` is a cycle, which these objects do not have natively)
+    push!(img.inprogress, x)
+    try
+        for f in fields
+            i = Base.fieldindex(T, f)
+            S = fields_object_slot(fieldtype(T, i))
+            if isdefined(x, i)
+                # (a pointer as in any mutable object of the image: `struct_global!`)
+                raw = (T, f) in img.cgm.config.image_pointer_fields
+                append!(init, const_leaves(img, raw ? getfield(x, i) : image_field(x, i), S; raw_pointer=raw,
+                                           reset_pointers=!raw && resets_boxed_pointers(T, i)))
+            else
+                push!(init, default_inst(only(layout(ts, S).leaves).type))
+            end
+        end
+    finally
+        delete!(img.inprogress, x)
     end
     push!(init, Inst(:struct_new, st))
-    g = add_global!(img.cgm.mod, "jl_typename_" * replace(string(tn.name), r"[^A-Za-z0-9_]" => "_"),
-                    RefType(st, false), false, init)
-    img.globals[tn] = g
+    g = add_global!(img.cgm.mod, global_name(img, x), RefType(st, false), false, init)
+    img.globals[x] = g
     return g
 end
 

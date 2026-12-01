@@ -1135,9 +1135,13 @@ function emit_expr!(fc::FnCtx, ex::Expr, @nospecialize(typ))
     elseif head === :invoke
         return emit_invoke!(fc, ex, typ)
     elseif head === :invoke_modify
-        # `modifyfield!(x, f, op, v, order)` with the method of `op` resolved
+        # `modifyfield!(x, f, op, v, order)` with the method of `op` resolved (or, of the
+        # builtin named second, `modifyglobal!(m, s, op, v)`, `memoryrefmodify!(r, op, v, ...)`)
+        f = operand(fc, ex.args[2])
+        (isconstant(f) && haskey(ATOMIC_BUILTINS, constant_value(f))) ||
+            unsupported("an atomic modification by a builtin not known at compile time")
         args = Any[operand(fc, a) for a in ex.args[3:end]]
-        return emit_builtin!(fc, Core.modifyfield!, args, typ)
+        return emit_builtin!(fc, constant_value(f), args, typ)
     elseif head === :new
         T = operand(fc, ex.args[1])
         args = CGVal[operand(fc, a) for a in ex.args[2:end]]
