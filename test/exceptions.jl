@@ -464,9 +464,14 @@ end
 # backtraces: none in a module (no frames to look up), so code that takes one with an exception runs
 bt_catch(i::Int) = (try error("x$i") catch; length(catch_backtrace()) end)
 bt_here(i::Int) = length(backtrace()) + i
-bt_keep(i::Int) = (try i > 0 && error("x$i"); (false, false) catch e; bt = catch_backtrace(); (e isa ErrorException, bt isa Vector) end)
+bt_sp(sp::Bool) = (v = ccall(:jl_backtrace_from_here, Ref{Core.SimpleVector}, (Cint, Cint), sp, 0); (length(v), length(v[length(v)]::Vector)))
+const BT_KEPT = Ref{Vector{Union{Ptr{Nothing},Base.InterpreterIP}}}()
+bt_keep(i::Int) = (try i > 0 && error("x$i"); -1 catch e; BT_KEPT[] = catch_backtrace(); (e isa ErrorException) + length(BT_KEPT[]) end)
 @testset "backtraces" begin
     @test wasm_run(wcompile(bt_catch, (Int,)), "bt_catch", 1; rettype=Int) == 0
     @test wasm_run(wcompile(bt_here, (Int,)), "bt_here", 2; rettype=Int) == 2
-    @wtest bt_keep(1)
+    @test wasm_run(wcompile(bt_sp, (Bool,)), "bt_sp", false; rettype=Tuple{Int,Int}) == (2, 0)
+    @test wasm_run(wcompile(bt_sp, (Bool,)), "bt_sp", true; rettype=Tuple{Int,Int}) == (3, 0)
+    @test bt_sp(false)[1] == 2 && bt_sp(true)[1] == 3
+    @test wasm_run(wcompile(bt_keep, (Int,)), "bt_keep", 1; rettype=Int) == 1
 end

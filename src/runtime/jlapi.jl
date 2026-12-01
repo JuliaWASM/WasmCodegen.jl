@@ -366,9 +366,13 @@ const N_THREADS_PER_POOL = Cint[0, 1]
 @wasm_method Threads._nthreads_in_pool(tpid::Int8) = Int(N_THREADS_PER_POOL[tpid + 1])
 
 """
-`jl_backtrace_from_here`, `jl_get_backtrace`: the frames of a backtrace (`backtrace()`,
-`catch_backtrace()`), none here: a module has no frames to look up (`stacktrace` of them is
-empty). Code that keeps or prints a backtrace with an exception (`CapturedException`,
-`showerror(io, e, bt)`, `@error ... exception = (e, catch_backtrace())`) runs, without frames.
+`jl_get_backtrace`, `jl_backtrace_from_here`: the frames of a backtrace (`catch_backtrace()`,
+`backtrace()`), none here: a module has no frames to look up, so the backtrace a program takes
+with an exception is empty (natively it never is). Only taking one is supported: what looks
+frames up (`stacktrace`, `CapturedException`, `showerror(io, e, bt)`) is still unsupported, as
+`jl_lookup_code_address` is.
 """
-empty_backtrace(args...) = Core.svec(Ptr{Cvoid}[], Any[])
+empty_backtrace() = Core.svec(Ptr{Cvoid}[], Any[])
+# (with `returnsp`, the stack pointers of the frames as a third element)
+backtrace_from_here(returnsp::Cint, skip::Cint) =
+    returnsp != 0 ? Core.svec(Ptr{Cvoid}[], Any[], Ptr{Cvoid}[]) : empty_backtrace()
