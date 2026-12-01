@@ -96,7 +96,9 @@ const CONST_FOREIGNCALLS = Dict{Symbol,Any}(
 
 """
 The C runtime's queries of a binding (`(m, s) -> Cint`), answered when the module is compiled where
-the binding is known then (`foreigncall.jl`): its Julia function, called in the program's world.
+the binding is known then (`foreigncall.jl`): its Julia function, called in the program's world
+(Base's, a method of any world a program is compiled in, which a function of this package is not: a
+program that replaces `Base.ispublic` has its answer for the foreign call too).
 """
 const BINDING_QUERIES = Dict{Symbol,Any}(
     :jl_is_const => isconst, :jl_module_public_p => Base.ispublic,
