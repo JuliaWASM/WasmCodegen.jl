@@ -109,6 +109,8 @@ td_isa_concrete(x::Int, j::Int) = x isa td_isa_t(j)
 td_isa_union(i::Int, j::Int) = (i > 1 ? 2.5 : i) isa td_isa_t(j)
 const TD_ISA_KINDS = Union{DataType,UnionAll}[Int, Vector, Real]
 td_isa_kinds(x::Int, j::Int) = x isa TD_ISA_KINDS[j]
+const TD_ISA_VALS = Union{Int,Vector{Int}}[1, [1]]
+td_isa_kinds_of(i::Int, j::Int) = TD_ISA_VALS[i] isa TD_ISA_KINDS[j]
 td_typeassert_value(j::Int) = (try v = typeassert(Number[1, 2.5][1], td_isa_t(j)); v isa Int ? v + 10 : -1 catch; 0 end)
 @testset "isa of a type known only at run time" begin
     for j in eachindex(TD_ISA_TYPES)
@@ -118,6 +120,8 @@ td_typeassert_value(j::Int) = (try v = typeassert(Number[1, 2.5][1], td_isa_t(j)
     end
     for j in eachindex(TD_ISA_KINDS)
         @wtest td_isa_kinds(1, j)
+        @wtest td_isa_kinds_of(1, j)
+        @wtest td_isa_kinds_of(2, j)
     end
     @wtest td_typeassert_value(5)
     @wtest td_typeassert_value(7)
