@@ -192,6 +192,9 @@ function overlay_match(@nospecialize(sig), o::Method, fully_covers::Bool)
 end
 CC.isoverlayed(::WasmMethodTable) = false
 
+"The longest tuple whose splat into a call the optimizer makes a call of the elements (Julia's default: 32)."
+const MAX_TUPLE_SPLAT = 1024
+
 """
     WasmInterpreter(; world, extensions=())
 
@@ -215,7 +218,11 @@ function WasmInterpreter(; world::UInt=Base.get_world_counter(), extensions=())
     # code would be compiled for, which widens arguments of type Function, Type and Vararg
     # that a method only passes on (JuliaSyntax's parser passes its subparsers as
     # `down::Function`): a closed world has no dynamic dispatch to fall back on
-    opt_params = CC.OptimizationParams(; compilesig_invokes=false)
+    # a splat of a tuple of known length into a call (`f(t...)`) is a call of `f` with its
+    # elements also beyond the optimizer's default of 32 elements, above which it leaves the splat
+    # (natively a dynamic call): SymbolicUtils' `array_literal` of more than 31 elements is
+    # `Base.vect(args...)` (MTK's generated functions of models with many array parameters)
+    opt_params = CC.OptimizationParams(; compilesig_invokes=false, max_tuple_splat=MAX_TUPLE_SPLAT)
     return WasmInterpreter(world, mt, CC.InferenceResult[], inf_params, opt_params,
                            CodegenSources(WasmCacheOwner(extensions, world)))
 end
