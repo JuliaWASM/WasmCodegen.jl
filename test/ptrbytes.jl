@@ -311,3 +311,21 @@ sha_hashes(k::Int) = (s = repeat("abc", k); (hash(SHA.sha512(s)), hash(SHA.sha25
         @test r isa Tuple && r[1] === :trap
     end
 end
+
+# Libc.calloc: zeroed memory of `n * size` bytes, as malloc's; a null pointer and ENOMEM where the product
+# overflows or is more than can be allocated (and so of malloc)
+pb_calloc(i::Int) = (p = Libc.calloc(4, 8); z = unsafe_load(Ptr{Int}(p), 3); unsafe_store!(Ptr{Int}(p), i, 2);
+                     v = unsafe_load(Ptr{Int}(p), 2); z32 = unsafe_load(Ptr{UInt8}(p), 32);
+                     unsafe_store!(Ptr{UInt8}(p), 0x7f, 32);
+                     last = unsafe_load(Ptr{UInt8}(p), 32); Libc.free(p); (z, v, z32, last))
+pb_calloc_overflow(n::UInt, size::UInt) = (ccall(:jl_set_errno, Cvoid, (Cint,), 0);
+                                           (Libc.calloc(n, size) == C_NULL, Libc.errno() == Libc.ENOMEM))
+pb_malloc_huge(n::UInt) = (ccall(:jl_set_errno, Cvoid, (Cint,), 0); (Libc.malloc(n) == C_NULL, Libc.errno() == Libc.ENOMEM))
+@testset "Libc.calloc" begin
+    @wtest pb_calloc(5)
+    @wtest pb_calloc_overflow(typemax(UInt), UInt(2))
+    @wtest pb_calloc_overflow((UInt(1) << 63) + 1, UInt(2))   # (a product that wraps to 2)
+    @wtest pb_calloc_overflow(typemax(UInt), UInt(1))
+    @wtest pb_calloc_overflow((UInt(1) << 62) + 1, UInt(1))
+    @wtest pb_malloc_huge(typemax(UInt))
+end
