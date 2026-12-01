@@ -758,23 +758,28 @@ end
 # The fields of type objects a program reads at run time (`T.name`, `T.parameters`, ... of a
 # `DataType`, `UnionAll` or `Union` known only at run time; `get_field`, builtins.jl): each a
 # function of the module's types, for a table (`map_type_value`), of the value in an object
-# (a table holds objects: `nothing`, flags and sizes are inline values), `NO_TYPE_FIELD` for a
-# type of another kind. (A type object here is its header and its id: these are what Base's
-# reflection, `fieldcount`, `isconcretetype`, `supertype`, ..., reads of one.)
+# (a table holds objects: `nothing`, flags and sizes are inline values), whose field is
+# undefined where the type's is (the `types` of a type not instantiated; a type of another
+# kind, which is never read). (A type object here is its header and its id: these are what
+# Base's reflection, `fieldcount`, `isconcretetype`, `supertype`, ..., reads of one.)
 mutable struct TypeField   # (mutable: an object of the image; never mutated)
     v::Any
+    TypeField() = new()
+    TypeField(@nospecialize(v)) = new(v)
 end
-const NO_TYPE_FIELD = TypeField(nothing)
-datatype_name(@nospecialize(T)) = T isa DataType ? TypeField(T.name) : NO_TYPE_FIELD
-datatype_super(@nospecialize(T)) = T isa DataType ? TypeField(T.super) : NO_TYPE_FIELD
-datatype_parameters(@nospecialize(T)) = T isa DataType ? TypeField(T.parameters) : NO_TYPE_FIELD
-datatype_types(@nospecialize(T)) = T isa DataType && isdefined(T, :types) ? TypeField(T.types) : NO_TYPE_FIELD
-datatype_hash(@nospecialize(T)) = T isa DataType ? TypeField(T.hash) : NO_TYPE_FIELD
-datatype_flags(@nospecialize(T)) = T isa DataType ? TypeField(T.flags) : NO_TYPE_FIELD
-unionall_var(@nospecialize(T)) = T isa UnionAll ? TypeField(T.var) : NO_TYPE_FIELD
-unionall_body(@nospecialize(T)) = T isa UnionAll ? TypeField(T.body) : NO_TYPE_FIELD
-union_a(@nospecialize(T)) = T isa Union ? TypeField(T.a) : NO_TYPE_FIELD
-union_b(@nospecialize(T)) = T isa Union ? TypeField(T.b) : NO_TYPE_FIELD
+# (`getfield`: a type may have a `getproperty` of its own)
+type_field(@nospecialize(T), @nospecialize(K), name::Symbol) =
+    T isa K && isdefined(T, name) ? TypeField(getfield(T, name)) : TypeField()
+datatype_name(@nospecialize(T)) = type_field(T, DataType, :name)
+datatype_super(@nospecialize(T)) = type_field(T, DataType, :super)
+datatype_parameters(@nospecialize(T)) = type_field(T, DataType, :parameters)
+datatype_types(@nospecialize(T)) = type_field(T, DataType, :types)
+datatype_hash(@nospecialize(T)) = type_field(T, DataType, :hash)
+datatype_flags(@nospecialize(T)) = type_field(T, DataType, :flags)
+unionall_var(@nospecialize(T)) = type_field(T, UnionAll, :var)
+unionall_body(@nospecialize(T)) = type_field(T, UnionAll, :body)
+union_a(@nospecialize(T)) = type_field(T, Union, :a)
+union_b(@nospecialize(T)) = type_field(T, Union, :b)
 "The functions of `map_type_value` of the fields of type objects, by (type, field name)."
 const TYPE_FIELDS = Dict{Tuple{Any,Symbol},Any}(
     (DataType, :name) => datatype_name, (DataType, :super) => datatype_super,
@@ -784,6 +789,8 @@ const TYPE_FIELDS = Dict{Tuple{Any,Symbol},Any}(
     (Union, :a) => union_a, (Union, :b) => union_b)
 "`getfield(T, f)` of a type object `T` known only at run time: `g` of `TYPE_FIELDS`, from its table."
 @inline read_type_field(g::F, @nospecialize(T)) where {F} = (map_type_value(g, T)::TypeField).v
+"`isdefined(T, f)` of a type object `T` known only at run time, as `read_type_field`."
+@inline type_field_defined(g::F, @nospecialize(T)) where {F} = isdefined(map_type_value(g, T)::TypeField, :v)
 
 "For `map_type_value`: `sizeof(T)`, or the message of the error it natively throws."
 type_size(@nospecialize(T)) = try

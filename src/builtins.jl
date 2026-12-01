@@ -592,8 +592,7 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
             return pop_val!(fc, Int)
         end
         # (of a type object, the size of the type it is, not of a type object: from a table)
-        (x.typ === DataType || x.typ === UnionAll || x.typ === Union) &&
-            return call_runtime!(fc, Runtime.type_sizeof, CGVal[x])
+        x.typ <: Type && return call_runtime!(fc, Runtime.type_sizeof, CGVal[x])
         isconcretetype(x.typ) && !is_memory_type(x.typ) && x.typ !== String &&
             return const_value(fc, Core.sizeof(x.typ))
         unsupported("sizeof of a value of type ", x.typ)
@@ -651,6 +650,10 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     T = x.typ
     any(R -> T === R, OPAQUE_RUNTIME_TYPES) &&
         unsupported("isdefined on a field of the runtime object type ", T, " (serialized with its header only)")
+    # (of a type object known only at run time: from the table its field is read from, `get_field`)
+    g = get(Runtime.TYPE_FIELDS, (T, fieldname(T, i)), nothing)
+    g !== nothing && maybe_undef_field(T, i) && !isbitstype(fieldtype(T, i)) &&
+        return call_runtime!(fc, Runtime.type_field_defined, CGVal[ghost(typeof(g), g), x])
     l = layout(fc, T)
     # (natively a field constructors cannot leave out is defined; one they may is defined
     # where its pointer, or an inline value's first pointer, is not null: `undef_leaf`)

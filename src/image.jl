@@ -1034,11 +1034,11 @@ function typename_object_global!(img::Image, tn::Core.TypeName)
     ts = types(img)
     st = typename_object_type!(ts)
     init = Inst[Inst(:i32_const, typeid!(ts, Core.TypeName)), header_hash(img, tn)]
-    for f in (:name, :module, :singletonname, :names, :wrapper)
-        push!(init, Inst(:global_get, object_global!(img, getfield(tn, f))))
+    for f in TYPENAME_FIELDS
+        v = getfield(tn, f)
+        push!(init, v isa Integer ? Inst(:i32_const, Int32(v)) : Inst(:global_get, object_global!(img, v)))
     end
-    push!(init, Inst(:i32_const, Int32(tn.n_uninitialized)), Inst(:i32_const, Int32(tn.flags)),
-          Inst(:i32_const, Int32(tn.max_methods)), Inst(:struct_new, st))
+    push!(init, Inst(:struct_new, st))
     g = add_global!(img.cgm.mod, "jl_typename_" * replace(string(tn.name), r"[^A-Za-z0-9_]" => "_"),
                     RefType(st, false), false, init)
     img.globals[tn] = g

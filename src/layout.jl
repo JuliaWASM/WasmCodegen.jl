@@ -508,16 +508,19 @@ The Wasm struct type of `Core.TypeName` objects: the header, the name (first, as
 """
 function typename_object_type!(ts::Types)
     get!(ts.boxes, :typenameobject) do
-        ref(T) = FieldType(layout(ts, T).leaves[1].type, false)
-        add_type!(ts.mod, StructType([FieldType(I32, false), FieldType(I32, true),
-                                       ref(Symbol), ref(Module), ref(Symbol), ref(Core.SimpleVector),
-                                       ref(Any), FieldType(I32, false), FieldType(I32, false),
-                                       FieldType(I32, false)]);
-                  final=true, super=ts.jlvalue)
+        fields = [FieldType(I32, false), FieldType(I32, true)]
+        for f in TYPENAME_FIELDS
+            FT = fieldtype(Core.TypeName, f)
+            push!(fields, FieldType(FT <: Integer ? I32 : layout(ts, FT).leaves[1].type, false))
+        end
+        add_type!(ts.mod, StructType(fields); final=true, super=ts.jlvalue)
     end
 end
 
-"The fields of `Core.TypeName` objects that `typename_object_type!` holds, in its order."
+"""
+The fields of `Core.TypeName` objects that `typename_object_type!` holds, in its order (a
+reference each, or an i32 of an integer).
+"""
 const TYPENAME_FIELDS = (:name, :module, :singletonname, :names, :wrapper, :n_uninitialized, :flags, :max_methods)
 
 "The field of the array of the objects of `Memory`, `String` and `Symbol`."

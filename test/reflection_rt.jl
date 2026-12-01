@@ -252,7 +252,7 @@ end
 struct RPt; x::Float64; y::Float64; end
 mutable struct RMut; a::Int; end
 const RT_DTS = Any[Int, Float64, RPt, Vector{Int}, Tuple{Int,Float64}, String, RMut, AbstractFloat, Signed]
-const RT_UAS = Any[Vector, Array, AbstractVector]
+const RT_UAS = Any[Vector, Array, AbstractVector, Val]
 const RT_UNS = Any[Union{Int,Nothing}, Union{Float64,String,Missing}]
 const RT_VALS = Any[1, 2.0, RPt(1.0, 2.0), [1, 2], (1, 2.0), "s", RMut(1)]
 const RT_MODS = Module[Core, Base, ReflectionRT]
@@ -264,7 +264,20 @@ dt_fields(i::Int) = (T = rdt(i); (hash(String(nameof(T))), length(T.parameters),
                                   pos(T.super, Any[Signed, AbstractFloat, Any, DenseVector{Int}, Real]),
                                   pos(parentmodule(T), RT_MODS)))
 dt_fieldcount(i::Int) = (T = rdt(i); (fieldcount(T), length(T.types)))
-dt_sizeof(i::Int) = sizeof(rdt(i))
+# (of a type with no size, the native error: its message)
+dt_sizeof(i::Int) = try sizeof(rdt(i)) catch err; err isa ErrorException ? -length(err.msg::String) : 0 end
+# (of a type object of any kind)
+const RT_TYPES = Type[Int, Vector, Union{Int,Missing}, Union{}, String, RPt]
+type_sizeof(i::Int) = try sizeof(RT_TYPES[i]) catch err; err isa ErrorException ? -1 : -2 end
+# a field the type leaves undefined (the `types` of a type not instantiated), and one read past
+# a `getproperty` of the type's own
+struct RPair{A,B}; a::A; b::B; end
+struct RWidget end
+Base.getproperty(::Type{RWidget}, s::Symbol) = s === :super ? Signed : getfield(RWidget, s)
+const RT_ODD = DataType[Base.unwrap_unionall(RPair{Int}), RWidget, RPt]
+odd_types(i::Int) = (T = RT_ODD[i]; (isdefined(T, :types), isdefined(T, :name),
+                                     try length(getfield(T, :types)) catch err; err isa UndefRefError ? -1 : -2 end))
+odd_super(i::Int) = getfield(RT_ODD[i], :super) === Any
 dt_typeof_name(i::Int) = (x = RT_VALS[i]; (hash(String(nameof(typeof(x)))), fieldcount(typeof(x))))
 dt_typename(i::Int) = (tn = rdt(i).name; (pos(tn.module, RT_MODS), length(tn.names), hash(String(tn.name))))
 ua_fields(i::Int) = (U = RT_UAS[i]::UnionAll; (Base.unwrap_unionall(U) isa DataType, hash(String(U.var.name)), U.body isa UnionAll))
@@ -274,7 +287,15 @@ un_fields(i::Int) = (U = RT_UNS[i]::Union; (length(Base.uniontypes(U)), U.a === 
         @wtest dt_preds(i)
         @wtest dt_fields(i)
         @wtest dt_typename(i)
-        @wtest dt_sizeof(i)   # (abstract types: the native error, a trap)
+        @wtest dt_sizeof(i)
+    end
+    for i in eachindex(RT_TYPES)
+        @wtest type_sizeof(i)
+    end
+    @test !isdefined(RT_ODD[1], :types)
+    for i in eachindex(RT_ODD)
+        @wtest odd_types(i)
+        @wtest odd_super(i)
     end
     for i in 1:7
         @wtest dt_fieldcount(i)
