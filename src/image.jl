@@ -1038,13 +1038,24 @@ const OPAQUE_RUNTIME_TYPES = Any[Core.CodeInstance, Core.MethodInstance, Method,
 function fields_object_global!(img::Image, @nospecialize(x), st, fields)
     ts = types(img)
     init = Inst[Inst(:i32_const, typeid!(ts, typeof(x))), header_hash(img, x)]
-    for f in fields
-        S = fields_object_slot(fieldtype(typeof(x), f))
-        if isdefined(x, f)
-            append!(init, const_leaves(img, getfield(x, f), S))
-        else
-            push!(init, default_inst(only(layout(ts, S).leaves).type))
+    T = typeof(x)
+    # (a field that refers back to `x` is a cycle, which these objects do not have natively)
+    push!(img.inprogress, x)
+    try
+        for f in fields
+            i = Base.fieldindex(T, f)
+            S = fields_object_slot(fieldtype(T, i))
+            if isdefined(x, i)
+                # (a pointer as in any mutable object of the image: `struct_global!`)
+                raw = (T, f) in img.cgm.config.image_pointer_fields
+                append!(init, const_leaves(img, raw ? getfield(x, i) : image_field(x, i), S; raw_pointer=raw,
+                                           reset_pointers=!raw && resets_boxed_pointers(T, i)))
+            else
+                push!(init, default_inst(only(layout(ts, S).leaves).type))
+            end
         end
+    finally
+        delete!(img.inprogress, x)
     end
     push!(init, Inst(:struct_new, st))
     g = add_global!(img.cgm.mod, global_name(img, x), RefType(st, false), false, init)

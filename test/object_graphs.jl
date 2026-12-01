@@ -372,7 +372,13 @@ module HoldsMethods
                                            Int(m.line), Int(m.nargs), m.isva, m.sig === Tuple{typeof(f),Int}))
     numbers(i::Int) = (m = MS[i]; (Int(m.nargs), Int(m.nkw), m.isva, Int(m.nospecialize), Int(m.line)))
     mi_fields(x::Float64) = (MI.specTypes === Tuple{typeof(f),Int}, MI.def === M[])
-    unset(i::Int) = (mi = UNSET[]::Core.MethodInstance; (mi.def === HoldsMethods, try mi.specTypes; 1 catch e; e isa UndefRefError ? 2 : 3 end))
+    # (read as a field of any object: natively code that knows the object's type takes the field for set)
+    unset(i::Int) = (mi = UNSET[]; (getfield(mi, :def) === HoldsMethods, try getfield(mi, :specTypes) === nothing ? 1 : 0 catch e; e isa UndefRefError ? 2 : 3 end))
+    # (a Method whose `name` is not set, and a MethodInstance whose `specTypes` refers back to it)
+    const UNNAMED = Ref{Any}(ccall(:jl_new_method_uninit, Ref{Method}, (Any,), HoldsMethods))
+    unnamed(i::Int) = try getfield(UNNAMED[], :name) === :f ? 1 : 0 catch e; e isa UndefRefError ? 2 : 3 end
+    const CYCLE = (mi = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ()); mi.def = HoldsMethods; mi.specTypes = (mi,); mi)
+    cycle(i::Int) = (CYCLE.specTypes::Tuple{Core.MethodInstance})[1] === CYCLE
     odd(i::Int) = ODD.specTypes === 17
 end
 
@@ -383,6 +389,10 @@ end
         @wtest HoldsMethods.numbers(i)
     end
     @wtest HoldsMethods.mi_fields(1.0)
+    @test HoldsMethods.unset(1) == (true, 2)
     @wtest HoldsMethods.unset(1)
+    @test HoldsMethods.unnamed(1) == 2
+    @wtest HoldsMethods.unnamed(1)
+    @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(HoldsMethods.cycle, (Int,))
     @wtest HoldsMethods.odd(1)
 end

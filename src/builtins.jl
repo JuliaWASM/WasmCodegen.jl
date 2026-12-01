@@ -267,7 +267,7 @@ function get_field(fc::FnCtx, x::CGVal, i::Int)
         emit!(fc.b, :struct_get, l.wtype, HEADER_FIELDS + findfirst(==(fieldname(T, i)), fs) - 1)
         v = pop_val!(fc, FT)
         # (a field that is not set, a reference: null, an UndefRefError as natively)
-        if !isconcretetype(FT)
+        if only(layout(fc, fields_object_slot(FT)).leaves).type isa RefType
             push_val!(fc, v); emit!(fc.b, :ref_is_null)
             if!(fc.b); throw_error!(fc, Runtime.throw_undefref_error); end!(fc.b)
         end
