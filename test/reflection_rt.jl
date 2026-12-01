@@ -283,6 +283,10 @@ const RT_ABS = AbstractVector[[1], [2]]
 abs_isdefined(i::Int) = isdefined(RT_ABS[i], 1)
 dt_instance(i::Int) = isdefined(DataType[Int, Nothing, RWidget][i], :instance)
 dt_nofield(i::Int) = isdefined(rdt(i), Core.compilerbarrier(:const, fieldcount(DataType) + 1))
+# (of a struct, an index past its fields; of types all of one kind)
+struct_nofield(x::Int) = (isdefined(RPt(x, x), Core.compilerbarrier(:const, 3)), isdefined(RPt(x, x), Core.compilerbarrier(:const, 0)))
+const RT_ONEKIND = Union{Type{Int},Type{Nothing}}[Int, Nothing]
+onekind_isdefined(i::Int) = (isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 1)), isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 5)))
 const RT_ANYTYPES = Type[Base.unwrap_unionall(RPair{Int}), Int, Vector]
 type_isdefined(i::Int) = isdefined(RT_ANYTYPES[i], 4)
 dt_typeof_name(i::Int) = (x = RT_VALS[i]; (hash(String(nameof(typeof(x)))), fieldcount(typeof(x))))
@@ -311,6 +315,9 @@ un_fields(i::Int) = (U = RT_UNS[i]::Union; (length(Base.uniontypes(U)), U.a === 
         @wtest dt_instance(i)
     end
     @wtest dt_nofield(1)
+    @wtest struct_nofield(1)
+    @wtest onekind_isdefined(1)
+    @wtest onekind_isdefined(2)
     # (of a type object of a kind not known: which field the index is of is not either)
     @test_throws WasmCodegen.UnsupportedConstructs wcompile(type_isdefined, (Int,))
     for i in 1:7

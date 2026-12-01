@@ -646,23 +646,31 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
     unsupported("the builtin ", f)
 end
 
+# the kinds of type objects
+const TYPE_KINDS = (DataType, UnionAll, Union)
+
 function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     T = x.typ
     any(R -> T === R, OPAQUE_RUNTIME_TYPES) &&
         unsupported("isdefined on a field of the runtime object type ", T, " (serialized with its header only)")
-    # (of a type object known only at run time: from the table its field is read from, `get_field`)
-    g = nothing
-    if T === DataType || T === UnionAll || T === Union
+    if T <: Type && T !== Union{}
+        # of a type object known only at run time: by its kind, from the table its field is read
+        # from (`get_field`)
+        k = findfirst(K -> T <: K, TYPE_KINDS)
+        if k === nothing
+            isconstant(x) && return const_value(fc, isdefined(constant_value(x), i))
+            unsupported("isdefined on a field of a type object of type ", T, " (not known to be a DataType, a UnionAll or a Union)")
+        end
+        K = TYPE_KINDS[k]
+        1 <= i <= fieldcount(K) || return const_value(fc, false)
+        key = (K, fieldname(K, i))
+        g = get(() -> get(Runtime.TYPE_FIELDS_DEFINED, key, nothing), Runtime.TYPE_FIELDS, key)
+        g !== nothing && maybe_undef_field(K, i) && !isbitstype(fieldtype(K, i)) &&
+            return call_runtime!(fc, Runtime.type_field_defined, CGVal[ghost(typeof(g), g), x])
+    elseif T isa DataType && isconcretetype(T) && T !== Module
         # (no field of the type: natively false)
         1 <= i <= fieldcount(T) || return const_value(fc, false)
-        key = (T, fieldname(T, i))
-        g = get(() -> get(Runtime.TYPE_FIELDS_DEFINED, key, nothing), Runtime.TYPE_FIELDS, key)
-    elseif T <: Type
-        isconstant(x) && return const_value(fc, isdefined(constant_value(x), i))
-        unsupported("isdefined on a field of a type object of type ", T, " (not known to be a DataType, a UnionAll or a Union)")
     end
-    g !== nothing && maybe_undef_field(T, i) && !isbitstype(fieldtype(T, i)) &&
-        return call_runtime!(fc, Runtime.type_field_defined, CGVal[ghost(typeof(g), g), x])
     l = layout(fc, T)
     # (natively a field constructors cannot leave out is defined; one they may is defined
     # where its pointer, or an inline value's first pointer, is not null: `undef_leaf`)
