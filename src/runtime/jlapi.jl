@@ -363,14 +363,17 @@ What a module compiles for a call of the builtin `Core.invoke_in_world` (`Base.i
 which inference replaces by this (see `CC.abstract_call_known(::WasmInterpreter, ...)`). A module
 has one world, the one its code was compiled in (`Base.get_world_counter()` and
 `Base.tls_world_age()` are that world here), so a call in it is a direct call, and so is one in a
-later world, which natively is a call in the latest. The methods of an earlier world are not in
-the module: a call in one is an error. The errors of the builtin's own argument checks are the
-C runtime's.
+later world, which natively is a call in the latest. So is a call in a world from the one before
+the trim patches (`PRE_PATCH_WORLD`, the program's world) on: the patches only put the Wasm
+versions of Base's methods in place, and code the program built before the compile, such as a
+`CodeInstance` the patches invalidated and whose `max_world` the program then calls in, means that
+world. The methods of an earlier world are not in the module: a call in one is an error. The
+errors of the builtin's own argument checks are the C runtime's.
 """
 function invoke_in_world_module(world, f::F, args::Vararg{Any,N}) where {F,N}
     @inline
     world isa UInt || throw_builtin_type_error(:invoke_in_world, UInt, world)
-    world >= Base.tls_world_age() || throw_earlier_world()
+    world >= min(PRE_PATCH_WORLD[], Base.tls_world_age()) || throw_earlier_world()
     return f(args...)
 end
 invoke_in_world_module() = throw_argument_error("invoke_in_world: too few arguments (expected 2)")
