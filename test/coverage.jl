@@ -227,9 +227,20 @@ function glob_ops(i::Int)
     b = modifyglobal!(@__MODULE__, :COV_G, +, 1)
     r1 = replaceglobal!(@__MODULE__, :COV_G, i + 1, 10)
     r2 = replaceglobal!(@__MODULE__, :COV_G, i + 1, 20)
-    swapglobal!(@__MODULE__, :COV_G_ANY, i)
-    return (a, b.first, b.second, r1.old, r1.success, r2.old, r2.success, COV_G, COV_G_ANY::Int)
+    global COV_G_ANY = nothing
+    c = swapglobal!(@__MODULE__, :COV_G_ANY, i)
+    return (a, b.first, b.second, r1.old, r1.success, r2.old, r2.success, COV_G, c === nothing, COV_G_ANY::Int)
 end
+# (a modifier that throws: the location as it was)
+cov_thrower(a::Int, b::Int) = throw(DivideError())
+function amem_throws(i::Int)
+    m = AtomicMemory{Int}(undef, 1)
+    @atomic m[1] = i
+    r = try (@atomic m[1] cov_thrower 1); 0 catch e; e isa DivideError ? 1 : 2 end
+    return (r, @atomic m[1])
+end
+# (an element of a union of isbits types: unset in a new atomic memory natively, which the module cannot tell)
+amem_once_union(i::Int) = (m = AtomicMemory{Union{Nothing,Int}}(undef, 1); @atomiconce m[1] = i)
 glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglobalonce!(@__MODULE__, :COV_G_ONCE, 0); (a, b, COV_G_ONCE))
 
 @testset "atomics on memory and globals" begin
@@ -238,6 +249,9 @@ glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglo
     @wtest amem_bounds(2)
     @wtest amem_bounds(3)   # (a BoundsError natively: a trap)
     @wtest glob_ops(4)
+    @wtest amem_throws(4)
+    @test amem_once_union(4)
+    @test_throws WasmCodegen.UnsupportedConstructs wcompile(amem_once_union, (Int,))
     # (compiled before the native run defines the global: the module's image has it undefined)
     c = wcompile(glob_once, (Int,))
     @test wasm_run(c, "glob_once", 4; rettype=Tuple{Bool,Bool,Int}) == (true, false, 4)

@@ -95,121 +95,86 @@ function field_index(@nospecialize(T), f)
     return Int(f)
 end
 
+# the atomic builtins: the kind of location they are of, and the operation
+const ATOMIC_BUILTINS = IdDict{Any,Tuple{Symbol,Symbol}}()
+for (kind, names) in ((:field, (:swapfield!, :modifyfield!, :replacefield!, :setfieldonce!)),
+                      (:memory, (:memoryrefswap!, :memoryrefmodify!, :memoryrefreplace!, :memoryrefsetonce!)),
+                      (:global, (:swapglobal!, :modifyglobal!, :replaceglobal!, :setglobalonce!))),
+    (op, name) in zip((:swap, :modify, :replace, :setonce), names)
+    isdefined(Core, name) && (ATOMIC_BUILTINS[getfield(Core, name)] = (kind, op))
+end
+
 """
 The atomic operations on a field (`swapfield!`, `modifyfield!`, `replacefield!`,
-`setfieldonce!`): with one thread, the reads and writes they are, in order (orderings do not
-matter).
-"""
-function emit_atomic_field!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecialize(typ))
-    x, idx = args[1]::CGVal, args[2]::CGVal
-    isconstant(idx) || unsupported(f, " of a field not known at compile time")
-    i = field_index(x.typ, constant_value(idx))
-    if f === Core.swapfield!
-        old = get_field(fc, x, i)
-        set_field!(fc, x, i, args[3])
-        return old
-    elseif f === Core.modifyfield!
-        op, v = args[3]::CGVal, args[4]::CGVal
-        isconstant(op) || unsupported("modifyfield! of a function not known at compile time")
-        old = get_field(fc, x, i)
-        new = call_runtime!(fc, constant_value(op), CGVal[old, v])
-        set_field!(fc, x, i, new)
-        return emit_new!(fc, typ, CGVal[old, new])
-    elseif f === Core.replacefield!
-        old = get_field(fc, x, i)
-        success = emit_egal!(fc, old, args[3])
-        push_val!(fc, success)
-        if!(fc.b); set_field!(fc, x, i, args[4]); end!(fc.b)
-        return emit_new!(fc, typ, CGVal[old, success])
-    else
-        # setfieldonce!: set if undefined
-        undef = emit_isdefined!(fc, x, i)
-        push_val!(fc, undef); emit!(fc.b, :i32_eqz)
-        r = new_local!(fc, I32)
-        emit!(fc.b, :local_tee, r)
-        if!(fc.b); set_field!(fc, x, i, args[3]); end!(fc.b)
-        emit!(fc.b, :local_get, r)
-        return pop_val!(fc, Bool)
-    end
-end
-
-"""
-The atomic operations on a memory's element (`memoryrefswap!`, `memoryrefmodify!`,
+`setfieldonce!`), on a memory's element (`memoryrefswap!`, `memoryrefmodify!`,
 `memoryrefreplace!`, `memoryrefsetonce!`, of `@atomic m[i] ...` on an `AtomicMemory`) and on a
-global (`swapglobal!`, `modifyglobal!`, `replaceglobal!`, `setglobalonce!`, of a binding known
-at compile time): as on a field, the reads and writes they are, in order (one thread).
+global of a binding known at compile time (`swapglobal!`, `modifyglobal!`, `replaceglobal!`,
+`setglobalonce!`): with one thread, the reads and writes they are, in order (orderings do not
+matter, and are not checked).
 """
-function emit_atomic_memory!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecialize(typ))
-    r = args[1]::CGVal
-    E = ref_eltype(r.typ)
-    get() = outlined_memoryrefget!(fc, r, args[end], E)
-    set!(v) = outlined_memoryrefset!(fc, r, v, args[end])
-    if f === Core.memoryrefswap!
+function emit_atomic!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecialize(typ))
+    kind, op = ATOMIC_BUILTINS[f]
+    # the location: how it is read, written, and whether it is set; and the operands after it
+    if kind === :field
+        x, idx = args[1]::CGVal, args[2]::CGVal
+        isconstant(idx) || unsupported(f, " of a field not known at compile time")
+        i = field_index(x.typ, constant_value(idx))
+        get = () -> get_field(fc, x, i)
+        set! = v -> set_field!(fc, x, i, v)
+        isset = () -> emit_isdefined!(fc, x, i)
+        vals = args[3:end]
+    elseif kind === :memory
+        r = args[1]::CGVal
+        E = ref_eltype(r.typ)
+        # (an element of a union of isbits types is natively a reference in an atomic memory, unset
+        # in a new one; here it is stored as in any memory, where it is always set: `zero_defined`)
+        op === :setonce && E isa Union && zero_defined(E) &&
+            unsupported(f, " of an element of the union type ", E, " (as in any memory here: whether it is set cannot be told)")
+        get = () -> outlined_memoryrefget!(fc, r, args[end], E)
+        set! = v -> outlined_memoryrefset!(fc, r, v, args[end])
+        isset = () -> outlined_isassigned!(fc, r, args[end])
+        vals = args[2:end]
+    else
+        m, s = args[1], args[2]
+        (m isa CGVal && s isa CGVal && isconstant(m) && isconstant(s)) ||
+            unsupported(f, " of a binding not known at compile time")
+        ref = GlobalRef(constant_value(m), constant_value(s))
+        get = () -> operand(fc, ref)
+        set! = v -> set_global_var!(fc, ref, v)
+        isset = () -> isdefined_global!(fc, ref)
+        vals = args[3:end]
+    end
+    if op === :swap
         old = get()
-        set!(args[2])
+        set!(vals[1])
         return old
-    elseif f === Core.memoryrefmodify!
-        op, v = args[2]::CGVal, args[3]::CGVal
-        isconstant(op) || unsupported("memoryrefmodify! of a function not known at compile time")
+    elseif op === :modify
+        fn, v = vals[1]::CGVal, vals[2]::CGVal
+        isconstant(fn) || unsupported(f, " of a function not known at compile time")
+        # (the function is called as a value without fields)
+        Base.issingletontype(typeof(constant_value(fn))) ||
+            unsupported(f, " of a function with fields (of type ", typeof(constant_value(fn)), ")")
         old = get()
-        new = call_runtime!(fc, constant_value(op), CGVal[old, v])
+        new = call_runtime!(fc, constant_value(fn), CGVal[old, v])
+        new.kind === Bottom && return new
         set!(new)
         return emit_new!(fc, typ, CGVal[old, new])
-    elseif f === Core.memoryrefreplace!
+    elseif op === :replace
         old = get()
-        success = emit_egal!(fc, old, args[2])
+        success = emit_egal!(fc, old, vals[1])
         push_val!(fc, success)
-        if!(fc.b); set!(args[3]); end!(fc.b)
+        if!(fc.b); set!(vals[2]); end!(fc.b)
         return emit_new!(fc, typ, CGVal[old, success])
     else
-        # memoryrefsetonce!: set if unassigned
-        assigned = outlined_isassigned!(fc, r, args[end])
-        push_val!(fc, assigned); emit!(fc.b, :i32_eqz)
+        # set if it is not
+        push_val!(fc, isset()); emit!(fc.b, :i32_eqz)
         k = new_local!(fc, I32)
         emit!(fc.b, :local_tee, k)
-        if!(fc.b); set!(args[2]); end!(fc.b)
+        if!(fc.b); set!(vals[1]); end!(fc.b)
         emit!(fc.b, :local_get, k)
         return pop_val!(fc, Bool)
     end
 end
-
-function emit_atomic_global!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecialize(typ))
-    m, s = args[1], args[2]
-    (m isa CGVal && s isa CGVal && isconstant(m) && isconstant(s)) ||
-        unsupported(f, " of a binding not known at compile time")
-    ref = GlobalRef(constant_value(m), constant_value(s))
-    get() = operand(fc, ref)
-    if f === Core.swapglobal!
-        old = get()
-        set_global_var!(fc, ref, args[3])
-        return old
-    elseif f === Core.modifyglobal!
-        op, v = args[3]::CGVal, args[4]::CGVal
-        isconstant(op) || unsupported("modifyglobal! of a function not known at compile time")
-        old = get()
-        new = call_runtime!(fc, constant_value(op), CGVal[old, v])
-        set_global_var!(fc, ref, new)
-        return emit_new!(fc, typ, CGVal[old, new])
-    elseif f === Core.replaceglobal!
-        old = get()
-        success = emit_egal!(fc, old, args[3])
-        push_val!(fc, success)
-        if!(fc.b); set_global_var!(fc, ref, args[4]); end!(fc.b)
-        return emit_new!(fc, typ, CGVal[old, success])
-    else
-        # setglobalonce!: set if undefined
-        defined = isdefined_global!(fc, ref)
-        push_val!(fc, defined); emit!(fc.b, :i32_eqz)
-        k = new_local!(fc, I32)
-        emit!(fc.b, :local_tee, k)
-        if!(fc.b); set_global_var!(fc, ref, args[3]); end!(fc.b)
-        emit!(fc.b, :local_get, k)
-        return pop_val!(fc, Bool)
-    end
-end
-
-const ATOMIC_MEMORY_BUILTINS = Any[getfield(Core, n) for n in (:memoryrefswap!, :memoryrefmodify!, :memoryrefreplace!, :memoryrefsetonce!) if isdefined(Core, n)]
-const ATOMIC_GLOBAL_BUILTINS = Any[getfield(Core, n) for n in (:swapglobal!, :modifyglobal!, :replaceglobal!, :setglobalonce!) if isdefined(Core, n)]
 
 """Whether `f` names no field of the concrete type `T` (in code inference has not proven dead).
 (Of a module, `getfield` with a Symbol is natively a global of the module.)"""
@@ -568,9 +533,8 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
             return throw_error!(fc, Runtime.throw_bounds_error, () -> convert_repr(fc, x, Any), idx)
         end
         return checked_set_field!(fc, x, k, v, atomic)
-    elseif f === Core.swapfield! || f === Core.modifyfield! || f === Core.replacefield! ||
-           (isdefined(Core, :setfieldonce!) && f === Core.setfieldonce!)
-        return emit_atomic_field!(fc, f, args, typ)
+    elseif haskey(ATOMIC_BUILTINS, f)
+        return emit_atomic!(fc, f, args, typ)
     elseif f === Core.isdefined
         x, idx = args[1], args[2]
         if bad_field_index(idx.typ)
@@ -684,10 +648,6 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         m, s = args[1], args[2]
         (isconstant(m) && isconstant(s)) || unsupported("setglobal! of a binding not known at compile time")
         return set_global_var!(fc, GlobalRef(constant_value(m), constant_value(s)), args[3])
-    elseif any(g -> f === g, ATOMIC_GLOBAL_BUILTINS)
-        return emit_atomic_global!(fc, f, args, typ)
-    elseif any(g -> f === g, ATOMIC_MEMORY_BUILTINS)
-        return emit_atomic_memory!(fc, f, args, typ)
     elseif f === Core.memoryrefnew
         return outlined_memoryrefnew!(fc, args)
     elseif f === Core.memoryrefget
