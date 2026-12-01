@@ -324,6 +324,7 @@ pb_malloc_huge(n::UInt) = (ccall(:jl_set_errno, Cvoid, (Cint,), 0); (Libc.malloc
 @testset "Libc.calloc" begin
     @wtest pb_calloc(5)
     @wtest pb_calloc_overflow(typemax(UInt), UInt(2))
+    @wtest pb_calloc_overflow((UInt(1) << 63) + 1, UInt(2))   # (a product that wraps to 2)
     @wtest pb_calloc_overflow(typemax(UInt), UInt(1))
     @wtest pb_calloc_overflow((UInt(1) << 62) + 1, UInt(1))
     @wtest pb_malloc_huge(typemax(UInt))
