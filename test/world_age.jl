@@ -1,8 +1,10 @@
 # A module has one world, the one its code was compiled in: a program that checks a build's
 # validity (a CodeInstance's `min_world`/`max_world` against `Base.tls_world_age()`, as SynchJulia's
 # executables do) finds what it would natively in that world, and `Base.invoke_in_world` in that
-# world, or in a later one (natively the latest), is a direct call (runtime/jlapi.jl); in an earlier
-# world it is an error, as natively when that world has no such method.
+# world, or in a later one (natively the latest), is a direct call (runtime/jlapi.jl), and so is a call
+# in a world from the one before the trim patches on (code the program built before the compile, e.g.
+# a CodeInstance the patches invalidated, called in its max_world); in an earlier world it is an
+# error, as natively when that world has no such method.
 
 wa_callee(x::Int) = x + 1
 wa_callee(0)
@@ -26,6 +28,9 @@ wa_max_finite() = (@atomic WA_STALE_CI[].max_world) < typemax(UInt)
 wa_call(x::Int) = Base.invoke_in_world(Base.get_world_counter(), wa_callee, x)::Int
 wa_call_tls(x::Int) = Base.invoke_in_world(Base.tls_world_age(), wa_callee, x)::Int * 2
 wa_call_later(x::Int) = Base.invoke_in_world(typemax(UInt), wa_callee, x)::Int
+# (a world after the patches, this file is included in a session of them, and before the module's)
+const WA_FILE_WORLD = Base.get_world_counter()
+wa_call_file(x::Int) = Base.invoke_in_world(WA_FILE_WORLD, wa_callee, x)::Int
 wa_other(x::Int) = Base.invoke_in_world(UInt(1), wa_callee, x)::Int
 wa_kw(x::Int; a::Int=1) = x + a
 wa_call_kw(x::Int) = Base.invoke_in_world(Base.get_world_counter(), wa_kw, x; a=5)::Int
@@ -56,6 +61,7 @@ wa_builtin() = (Base.invoke_in_world isa Core.Builtin, wa_pick(Base.invoke_in_wo
     @wtest wa_call(3)
     @wtest wa_call_tls(3)
     @wtest wa_call_later(3)
+    @wtest wa_call_file(3)
     @wtest wa_call_kw(3)
     @wtest wa_call_splat(3)
     @wtest wa_other(3)  # (natively a MethodError: world 1 has no `wa_callee`; the module's error is its own)
