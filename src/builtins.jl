@@ -538,10 +538,7 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         end
         return convert_repr(fc, args[1], typ)
     elseif f === Core.typeof
-        x = args[1]::CGVal
-        isconcretetype(x.typ) && return const_value(fc, x.typ)
-        x.typ isa Union && all(isconcretetype, Base.uniontypes(x.typ)) && return typeof_union!(fc, x, typ)
-        return typeof_any!(fc, x, typ)
+        return emit_typeof!(fc, args[1]::CGVal, typ)
     elseif f === Core.tuple
         return make_tuple(fc, typ, CGVal[a for a in args])
     elseif f === Core.ifelse
@@ -671,14 +668,27 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
     return pop_val!(fc, Bool)
 end
 
+"`typeof(x)`: a constant of a concrete type, one of a union's, or from the table of `typeof`."
+function emit_typeof!(fc::FnCtx, x::CGVal, @nospecialize(typ))
+    isconcretetype(x.typ) && return const_value(fc, x.typ)
+    x.typ isa Union && all(isconcretetype, Base.uniontypes(x.typ)) && return typeof_union!(fc, x, typ)
+    return typeof_any!(fc, x, typ)
+end
+
 """
-`x isa t` of a type `t` not known at compile time, but one of a few (of static type
-`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is): of the one it is.
+`x isa t` of a type `t` not known at compile time. One of a few (of static type
+`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is): of the one it is. Any
+other type object (`T::DataType`), and a value that is not a type, for which `x isa T` is
+`typeof(x) <: T` (for a type, it is also `Type{x} <: T`): from the tables of `typeof` and of
+subtyping.
 """
 function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
-    all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts) && !isempty(Ts) ||
-        unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
+    if isempty(Ts) || !all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts)
+        t.typ <: Type && typeintersect(x.typ, Type) === Union{} ||
+            unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
+        return emit_subtype!(fc, emit_typeof!(fc, x, DataType), t)
+    end
     r = new_local!(fc, I32)
     emit!(fc.b, :i32_const, 0); emit!(fc.b, :local_set, r)
     for S in Ts
