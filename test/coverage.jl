@@ -241,6 +241,12 @@ function amem_throws(i::Int)
 end
 # (an element of a union of isbits types: unset in a new atomic memory natively, which the module cannot tell)
 amem_once_union(i::Int) = (m = AtomicMemory{Union{Nothing,Int}}(undef, 1); @atomiconce m[1] = i)
+# (in an ordinary memory it is set natively too)
+mem_once_union(i::Int) = (m = Memory{Union{Nothing,Int}}(undef, 1); Core.memoryrefsetonce!(Core.memoryrefnew(m), i, :not_atomic, :not_atomic, true))
+# (a type as the function of a modify)
+struct CovCount; n::Int; end
+CovCount(a::CovCount, i::Int) = CovCount(a.n + i)
+amem_ctor(i::Int) = (m = AtomicMemory{CovCount}(undef, 1); @atomic m[1] = CovCount(i); (@atomic m[1] CovCount 3).second.n)
 glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglobalonce!(@__MODULE__, :COV_G_ONCE, 0); (a, b, COV_G_ONCE))
 
 @testset "atomics on memory and globals" begin
@@ -251,7 +257,11 @@ glob_once(i::Int) = (a = setglobalonce!(@__MODULE__, :COV_G_ONCE, i); b = setglo
     @wtest glob_ops(4)
     @wtest amem_throws(4)
     @test amem_once_union(4)
-    @test_throws WasmCodegen.UnsupportedConstructs wcompile(amem_once_union, (Int,))
+    err = try; wcompile(amem_once_union, (Int,)); catch e; e; end
+    @test err isa WasmCodegen.UnsupportedConstructs && occursin("memoryrefsetonce!", sprint(showerror, err)) &&
+          occursin("Union{Nothing, Int64}", sprint(showerror, err))
+    @wtest mem_once_union(4)
+    @wtest amem_ctor(4)
     # (compiled before the native run defines the global: the module's image has it undefined)
     c = wcompile(glob_once, (Int,))
     @test wasm_run(c, "glob_once", 4; rettype=Tuple{Bool,Bool,Int}) == (true, false, 4)

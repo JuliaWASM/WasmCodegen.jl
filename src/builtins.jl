@@ -128,7 +128,7 @@ function emit_atomic!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecial
         E = ref_eltype(r.typ)
         # (an element of a union of isbits types is natively a reference in an atomic memory, unset
         # in a new one; here it is stored as in any memory, where it is always set: `zero_defined`)
-        op === :setonce && E isa Union && zero_defined(E) &&
+        op === :setonce && E isa Union && zero_defined(E) && (r.typ::DataType).parameters[1] === :atomic &&
             unsupported(f, " of an element of the union type ", E, " (as in any memory here: whether it is set cannot be told)")
         get = () -> outlined_memoryrefget!(fc, r, args[end], E)
         set! = v -> outlined_memoryrefset!(fc, r, v, args[end])
@@ -151,8 +151,8 @@ function emit_atomic!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecial
     elseif op === :modify
         fn, v = vals[1]::CGVal, vals[2]::CGVal
         isconstant(fn) || unsupported(f, " of a function not known at compile time")
-        # (the function is called as a value without fields)
-        Base.issingletontype(typeof(constant_value(fn))) ||
+        # (the function is called as a value without fields, or as the type it is)
+        (constant_value(fn) isa Type || Base.issingletontype(typeof(constant_value(fn)))) ||
             unsupported(f, " of a function with fields (of type ", typeof(constant_value(fn)), ")")
         old = get()
         new = call_runtime!(fc, constant_value(fn), CGVal[old, v])
