@@ -288,6 +288,9 @@ struct_nofield(x::Int) = (isdefined(RPt(x, x), Core.compilerbarrier(:const, 3)),
 const RT_ONEKIND = Union{Type{Int},Type{Nothing}}[Int, Nothing]
 onekind_isdefined(i::Int) = (isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 1)), isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 5)))
 const_isdefined(i::Int) = isdefined(Int, Core.compilerbarrier(:const, 1))
+# (a TypeName with fields that are not set)
+const RT_TNS = Core.TypeName[Int.name, ccall(:jl_new_typename_in, Any, (Any, Any, Cint, Cint), :RFresh, @__MODULE__, 0, 0)::Core.TypeName]
+tn_names(i::Int) = try length(getfield(RT_TNS[i], :names)) catch e; e isa UndefRefError ? -1 : -2 end
 const RT_ANYTYPES = Type[Base.unwrap_unionall(RPair{Int}), Int, Vector]
 type_isdefined(i::Int) = isdefined(RT_ANYTYPES[i], 4)
 dt_typeof_name(i::Int) = (x = RT_VALS[i]; (hash(String(nameof(typeof(x)))), fieldcount(typeof(x))))
@@ -317,6 +320,9 @@ un_fields(i::Int) = (U = RT_UNS[i]::Union; (length(Base.uniontypes(U)), U.a === 
     end
     @wtest dt_nofield(1)
     @wtest struct_nofield(1)
+    @test tn_names(2) == -1
+    @wtest tn_names(1)
+    @wtest tn_names(2)
     @wtest const_isdefined(1)
     @wtest onekind_isdefined(1)
     @wtest onekind_isdefined(2)

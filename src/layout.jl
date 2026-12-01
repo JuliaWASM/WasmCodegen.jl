@@ -490,8 +490,8 @@ end
 """
     named_object_type!(ts) -> TypeRef
 
-The Wasm struct type of `Core.TypeName` and `Module` objects: the header and the name (a
-Symbol), what code reads of them at run time (to print a type's or a module's name).
+The Wasm struct type of `Module` objects: the header and the name (a Symbol), what code reads
+of one at run time (to print a module's name).
 """
 function named_object_type!(ts::Types)
     get!(ts.boxes, :typename) do

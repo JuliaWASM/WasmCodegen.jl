@@ -428,11 +428,10 @@ function new_object_global!(img::Image, @nospecialize(x))
         return fields_object_global!(img, x, typename_object_type!(ts), TYPENAME_FIELDS)
     elseif T === Module
         st = named_object_type!(ts)
-        name = T === Module ? nameof(x) : x.name
+        name = nameof(x)
         init = Inst[Inst(:i32_const, typeid!(ts, T)), header_hash(img, x),
                     Inst(:global_get, object_global!(img, name)), Inst(:struct_new, st)]
-        g = add_global!(img.cgm.mod, (T === Module ? "jl_module_" : "jl_typename_") *
-                                     replace(string(name), r"[^A-Za-z0-9_]" => "_"),
+        g = add_global!(img.cgm.mod, "jl_module_" * replace(string(name), r"[^A-Za-z0-9_]" => "_"),
                         RefType(st, false), false, init)
         img.globals[x] = g
         return g
