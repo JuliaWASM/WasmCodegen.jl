@@ -91,6 +91,9 @@ const CONST_FOREIGNCALLS = Dict{Symbol,Any}(
     :jl_force_trace_compile_timing_enable => nothing, :jl_force_trace_compile_timing_disable => nothing,
     :jl_force_trace_dispatch_enable => nothing, :jl_force_trace_dispatch_disable => nothing,
     :jl_set_precompile_field_replace => nothing, :jl_is_in_pure_context => false,
+    # (a module never generates output: `Base.generating_output()`, which `OncePerProcess` and
+    # `__precompile__(false)` call at run time, is false)
+    :jl_generating_output => 0,
     # the build and the machine
     :jl_is_debugbuild => 0, :jl_is_assertsbuild => 0, :jl_is_memdebug => 0,
     :jl_running_on_valgrind => 0, :jl_SC_CLK_TCK => 100, :jl_getpagesize => 65536,
@@ -113,7 +116,7 @@ const FOREIGNCALL_HINTS = Pair{Regex,String}[
         "Libdl.dlopen/dlsym: there are no dynamic libraries in Wasm",
     r"^jl_(toplevel_eval|eval_string|load_$|load$|load_file_string|fl_parse|fl_lower|macroexpand|parse|lower|expand|method_def|declare_const|set_const|f_new_module|begin_new_module|end_new_module|module_import|module_using|eval_globalref)" =>
         "Core.eval/include_string/Meta.parse/macroexpand: evaluating or defining code at run time (the module is a closed world)",
-    r"^jl_(restore_|read_verify_header|match_cache_flags|cache_flags|generating_output|require_world|object_top_module|base_relative_to|is_file_tracked|write_compiler_output|create_system_image|init_restored_module|add_to_module_init_list)" =>
+    r"^jl_(restore_|read_verify_header|match_cache_flags|cache_flags|require_world|object_top_module|base_relative_to|is_file_tracked|write_compiler_output|create_system_image|init_restored_module|add_to_module_init_list)" =>
         "require/using/Base.compilecache at run time: package loading and precompilation",
     r"^jl_(compile_|add_codeinst_to_jit|get_JIT|get_libllvm|get_LLVM_VERSION|jit_total_bytes|dump_|get_llvmf_defn|extern_c|code_for_staged)" =>
         "code_llvm/code_native/precompile/@ccallable: code generation at run time",
