@@ -282,7 +282,7 @@ odd_super(i::Int) = getfield(RT_ODD[i], :super) === Any
 const RT_ABS = AbstractVector[[1], [2]]
 abs_isdefined(i::Int) = isdefined(RT_ABS[i], 1)
 dt_instance(i::Int) = isdefined(DataType[Int, Nothing, RWidget][i], :instance)
-dt_nofield(i::Int) = isdefined(rdt(i), Core.compilerbarrier(:const, 9))
+dt_nofield(i::Int) = isdefined(rdt(i), Core.compilerbarrier(:const, fieldcount(DataType) + 1))
 const RT_ANYTYPES = Type[Base.unwrap_unionall(RPair{Int}), Int, Vector]
 type_isdefined(i::Int) = isdefined(RT_ANYTYPES[i], 4)
 dt_typeof_name(i::Int) = (x = RT_VALS[i]; (hash(String(nameof(typeof(x)))), fieldcount(typeof(x))))

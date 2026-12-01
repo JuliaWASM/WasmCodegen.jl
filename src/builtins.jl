@@ -652,7 +652,7 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
         unsupported("isdefined on a field of the runtime object type ", T, " (serialized with its header only)")
     # (of a type object known only at run time: from the table its field is read from, `get_field`)
     g = nothing
-    if T isa DataType && isconcretetype(T)
+    if T === DataType || T === UnionAll || T === Union
         # (no field of the type: natively false)
         1 <= i <= fieldcount(T) || return const_value(fc, false)
         key = (T, fieldname(T, i))
