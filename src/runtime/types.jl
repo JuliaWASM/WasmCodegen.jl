@@ -494,6 +494,9 @@ as `throw_typeof_unknown`'s.)
     error(msg)
 end
 
+# A case of runtime isa for a tuple whose concrete type is absent from the image.
+@noinline isa_tuple(@nospecialize(x), ::Val{T}) where {T} = x isa T
+
 ## `Core.apply_type` and `new` of types known only at run time (see `reflection.jl`)
 
 new_has_hidden_fields(@nospecialize(C)) =

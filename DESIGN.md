@@ -155,9 +155,11 @@ dispatch. With `Config(verify=:warn)` (the default) it reports; `:error` fails a
 `--trim=safe` does. (The verifier on our own collection gives false positives: its fallback
 cache only knows CodeInstances of the native cache.)
 
-The code generator then reports every construct it cannot compile, all of them
-(`UnsupportedConstructs`), with `trim = :safe` (the default). `trim = :unsafe` compiles
-them to traps where they are, as `juliac --trim=unsafe`.
+With the default `trim = :safe` and `on_unsupported = :error`, the code generator
+reports unsupported constructs as `UnsupportedConstructs`. `on_unsupported = :trap`
+allows emission to continue, warns with the source locations, and emits a diagnostic
+followed by `unreachable` at each unsupported statement. `trim = :unsafe` alone keeps
+the original behavior of emitting bare traps for unsupported statements.
 
 ## 3. Structured IR
 

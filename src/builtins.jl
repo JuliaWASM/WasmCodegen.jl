@@ -535,10 +535,19 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
     elseif f === Core.isa
         T = args[2]
         isconstant(T) || return isa_types!(fc, args[1], T)
-        return emit_isa!(fc, args[1], constant_value(T))
+        C = constant_value(T)
+        C isa Type || return isa_type_error!(fc, T)
+        return emit_isa!(fc, args[1], C)
     elseif f === Core.typeassert
         T = args[2]
-        t = isconstant(T) ? emit_isa!(fc, args[1], constant_value(T)) : isa_types!(fc, args[1], T)
+        if isconstant(T)
+            C = constant_value(T)
+            C isa Type || return isa_type_error!(fc, T, :typeassert)
+            t = emit_isa!(fc, args[1], C)
+        else
+            t = isa_types!(fc, args[1], T, :typeassert)
+        end
+        t.kind === Bottom && return t
         if !(isconstant(t) && constant_value(t))
             push_val!(fc, t)
             emit!(fc.b, :i32_eqz)
@@ -687,13 +696,13 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
 end
 
 """
-`x isa t` of a type `t` not known at compile time, but one of a few (of static type
-`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is): of the one it is.
+`x isa t` of a type `t` not known at compile time. A union of exact type operands uses
+the static checks. Other type operands use the image's run-time type information.
 """
-function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
+function isa_types!(fc::FnCtx, x::CGVal, t::CGVal, name::Symbol=:isa)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
     all(S -> is_type_kind(S) && !(type_kind_parameter(S) isa TypeVar), Ts) && !isempty(Ts) ||
-        unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
+        return emit_runtime_isa!(fc, x, t, name)
     r = new_local!(fc, I32)
     emit!(fc.b, :i32_const, 0); emit!(fc.b, :local_set, r)
     for S in Ts

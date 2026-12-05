@@ -1,3 +1,5 @@
+isdefined(@__MODULE__, :wasm_run) || include("harness.jl")
+
 # Diagnostics of unsupported constructs stay bounded when the code has values and types of
 # deeply nested parametric types: recording them and printing the report are cut off.
 module BoundedDiagnostics
@@ -21,12 +23,40 @@ function allocated(f, args...)
 end
 end
 
+function unsupported_branch(mode::Int)
+    if mode == 1
+        return ccall(:wcg_unsupported_first, Int, (Int,), mode)
+    elseif mode == 2
+        return ccall(:wcg_unsupported_second, Int, (Int,), mode)
+    end
+    return mode + 42
+end
+
+@testset "unsupported construct traps" begin
+    @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(unsupported_branch, (Int,))
+    line = only(methods(unsupported_branch)).line
+    first_site = "diagnostics.jl:$(line + 2)"
+    second_site = "diagnostics.jl:$(line + 4)"
+    warning = Regex("(?s)emitted traps.*wcg_unsupported_first.*$(first_site).*wcg_unsupported_second.*$(second_site)")
+    c = @test_logs (:warn, warning) WasmCodegen.compile(unsupported_branch, (Int,);
+                                                       config=test_config(on_unsupported=:trap))
+    @test length(c.cgm.diagnostics) == 2
+    @test wasm_run(c, "unsupported_branch", 0; rettype=Int) === unsupported_branch(0)
+    for (mode, site, name) in ((1, first_site, "wcg_unsupported_first"), (2, second_site, "wcg_unsupported_second"))
+        got = wasm_run(c, "unsupported_branch", mode; rettype=Int)
+        @test got isa Tuple && got[1] === :trap && occursin("unreachable", got[2])
+        @test occursin(name, LAST_OUTPUT[]) && occursin(site, LAST_OUTPUT[])
+    end
+    @test wasm_run(c, "unsupported_branch", 3; rettype=Int) === unsupported_branch(3)
+end
+
 @testset "bounded diagnostics" begin
     B = BoundedDiagnostics
     maxlen = WasmCodegen.DIAGNOSTIC_MAXLEN
     @test WasmCodegen.limited_sprint(print, "abc") == "abc"
     s = WasmCodegen.limited_sprint(show, B.big())
-    @test occursin("W{W{W{", s) && endswith(s, "…") && sizeof(s) <= maxlen + sizeof("…")
+    @test occursin(r"W\{(?:[\w.]+\.)?W\{(?:[\w.]+\.)?W\{", s) &&
+          endswith(s, "…") && sizeof(s) <= maxlen + sizeof("…")
     @test WasmCodegen.limited_sprint(print, "αβγ"; maxlen = 3) == "α…"
     instance(f, argtypes...) = Base.specialize_method(which(f, argtypes), Tuple{typeof(f), argtypes...}, Core.svec())
     s = WasmCodegen.diagnostic_string("in ", instance(B.apply_dynamic, B.big()))
