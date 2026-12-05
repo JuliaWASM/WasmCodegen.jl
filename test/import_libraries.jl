@@ -237,9 +237,11 @@ end
     @test js.cgm.mod.memory === nothing
     lib = "{ implib_test: { add: (x, y) => { log.push(`add \${x} \${y}`); return BigInt(x) + y; } } }"
     @test run_js_bytes(js, lib, [("implib_add", Any[Int32(40), Int64(2)])]) == (["42"], ["add 40 2"])
-    # (an empty list changes nothing for either host)
+    # (an empty list changes nothing for either host: no import of the library, a trap that
+    # writes its diagnostic, with the JavaScript host's `write_byte`)
     for host in (:js, :wasi)
         c = WasmCodegen.compile(implib_note, (UInt32,); config = WasmCodegen.Config(; host, trim = :unsafe, on_unsupported = :trap))
-        @test isempty(import_list(c))
+        @test import_list(c) == (host === :js ? [("julia", "write_byte", ValType[I32, I32], ValType[])] : [])
+        @test length(c.cgm.diagnostics) == 1
     end
 end

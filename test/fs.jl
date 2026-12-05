@@ -908,7 +908,8 @@ strerror_sum(k::Int) = Int32(sum(codeunits(Base.Libc.strerror(k))))
         env = Dict("TMP" => "/foo/", "HOME" => "/h")
         tmpdir === nothing || (env["TMPDIR"] = tmpdir)
         native = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-            withenv(() -> dirs(1), "TMPDIR" => tmpdir, env...)
+            # (`TMPDIR` once: `withenv` restores a repeated variable to its first value it set)
+            withenv(() -> dirs(1), "TMPDIR" => tmpdir, "TMP" => env["TMP"], "HOME" => env["HOME"])
         end
         @test native == (tmpdir === nothing ? 402 : 2)
         @test wasm_run(c, "dirs", 1; rettype=Int32, wasi_env=env) == native
