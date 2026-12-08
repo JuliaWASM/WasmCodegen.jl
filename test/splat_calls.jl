@@ -26,8 +26,11 @@ sp_vectf(x::Float64) = (v = Base.vect(ntuple(i -> x * i, Val(36))...); (eltype(v
 sp_fixed(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, bb, cc, dd, ee, ff, gg, hh) =
     a + 2b + 3c + hh
 sp_call_fixed(x::Float64) = sp_fixed(ntuple(i -> x + i, Val(34))...)
-sp_va(xs...) = (length(xs), xs[end])
-sp_call_va(x::Float64) = sp_va(sp_args(x)..., x)[1]
+@noinline sp_va(xs...) = (length(xs), xs[end], xs[39])
+sp_call_va(x::Float64) = sp_va(sp_args(x)..., x)
+# more Wasm parameters than a function may have: unsupported, not a module that does not validate
+@eval @noinline sp_wide($([Symbol(:x, i) for i in 1:1001]...)) = x1 + x1001
+sp_call_wide(x::Int) = sp_wide(ntuple(_ -> x, Val(1001))...)
 
 @testset "splatting a tuple of known length into a call" begin
     @test sp_vect40(1.5)[1:2] == (40, true)
@@ -36,6 +39,12 @@ sp_call_va(x::Float64) = sp_va(sp_args(x)..., x)[1]
     @wtest sp_vectf(2.0)
     @wtest sp_call_fixed(1.0)
     @wtest sp_call_va(3.0)
+    @test sp_call_wide(7) == 14
+    @test try
+        Main.WasmCodegen.compile(sp_call_wide, (Int,); config=Main.test_config()); false
+    catch e
+        e isa Main.WasmCodegen.UnsupportedConstructs && occursin("a function of 1001 Wasm parameters (at most 1000)", sprint(showerror, e))
+    end
 end
 
 end
