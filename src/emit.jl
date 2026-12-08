@@ -45,6 +45,9 @@ function function_name(cgm::CGModule, mi::Core.MethodInstance)
     return string(replace(base, r"[^A-Za-z0-9_!]" => "_"), "_", length(cgm.mod.funcs) + 1)
 end
 
+"The most parameters of a Wasm function (the limit of the engines and of wasm-tools)."
+const MAX_FUNCTION_PARAMS = 1000
+
 """
     get_function!(cgm, mi) -> FuncInfo
 
@@ -77,6 +80,9 @@ function get_function!(cgm::CGModule, mi::Core.MethodInstance)
         append!(params, valtypes(cgm, A))
     end
     results = layout(cgm, rettype).kind === Bottom ? ValType[] : valtypes(cgm, rettype)
+    # (a module with such a function does not validate)
+    length(params) > MAX_FUNCTION_PARAMS &&
+        unsupported("a function of ", length(params), " Wasm parameters (at most ", MAX_FUNCTION_PARAMS, "): ", mi)
     func = add_func!(cgm.mod, function_name(cgm, mi), params, results)
     info = FuncInfo(mi, func, argtypes, rettype)
     cgm.funcs[mi] = info
