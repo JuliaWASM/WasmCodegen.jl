@@ -81,6 +81,8 @@ const CONST_FOREIGNCALLS = Dict{Symbol,Any}(
     :jl_gc_get_max_memory => 0, :jl_gc_set_max_memory => nothing,
     :jl_gc_add_ptr_finalizer => nothing, :jl_gc_add_finalizer => nothing,
     :jl_gc_add_finalizer_th => nothing, :jl_gc_add_quiescent => nothing,
+    # (`finalize(o)`: the finalizers it would run are never registered)
+    :jl_finalize_th => nothing,
     :jl_gc_enable_finalizers => nothing, :jl_gc_is_in_finalizer => 0,
     :jl_gc_init_finalizer_rng_state => nothing,
     

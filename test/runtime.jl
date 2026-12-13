@@ -97,7 +97,7 @@ rt_libc_rand(seed::UInt64) = (Libc.srand(seed); (Libc.rand(), Libc.rand(), Libc.
 # not the streams of seed 0 (whose first `Libc.rand()` is 362437)
 rt_rand_seeded(x::Int) = (Libc.rand() != UInt32(362437), Base.Partr.get_ptls_rng() != 0, x)
 
-# the GC: collection and finalizers are no-ops, weak references hold
+# the GC: collection and finalizers (registering one, `finalize`) are no-ops, weak references hold
 mutable struct RTBox; x::Int; end
 function rt_gc(x::Int)
     b = RTBox(x)
@@ -105,6 +105,7 @@ function rt_gc(x::Int)
     w = WeakRef(b)
     GC.gc(); GC.gc(false)
     GC.safepoint()
+    finalize(b)
     return (w.value === b, b.x)
 end
 # statistics are 0 (WasmGC has none): not compared with native, which has some
