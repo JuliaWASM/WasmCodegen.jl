@@ -360,10 +360,18 @@ end
 const N_THREADS_PER_POOL = Cint[0, 1]
 
 """
-`Threads._nthreads_in_pool(tpid)` (`jl_n_threads_per_pool[tpid]`): read from
-`N_THREADS_PER_POOL`, as natively from the C runtime's memory (see `@wasm_method`).
+`Threads._nthreads_in_pool(tpid)` (`jl_n_threads_per_pool[tpid]`): the one thread's pools, 1
+for the default pool and 0 for the interactive one. The result is the constant, so a guard such
+as `Threads.nthreads() > 1` folds and code that makes tasks only for more threads compiles; the
+read of `N_THREADS_PER_POOL` keeps the method no more `:consistent` than the native one (see
+`@wasm_method`), so a call is never evaluated natively with the build process's count.
 """
-@wasm_method Threads._nthreads_in_pool(tpid::Int8) = Int(N_THREADS_PER_POOL[tpid + 1])
+@wasm_method function Threads._nthreads_in_pool(tpid::Int8)
+    n = Int(N_THREADS_PER_POOL[tpid + 1])
+    expected = Int(tpid == 1)
+    n == expected || error("jl_n_threads_per_pool[$tpid] is $n, not $expected: a module has one thread")
+    return expected
+end
 
 """
 `jl_get_backtrace`, `jl_backtrace_from_here`: the frames of a backtrace (`catch_backtrace()`,

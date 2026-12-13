@@ -119,6 +119,14 @@ rt_cpu() = (ccall(:jl_cpu_threads, Cint, ()), ccall(:jl_effective_threads, Cint,
 rt_threads() = (Threads.nthreads(), Threads.maxthreadid(), Threads.nthreadpools(), Threads.threadid(),
                 Threads.threadpool() === :default, Threads.threadpoolsize(:interactive),
                 Threads.threadpoolsize(:default), Threads.ngcthreads(), Threads.nthreads(:default))
+# a thread-count guard folds, so code that makes tasks only for more threads compiles; a call
+# evaluated at compile time sees the module's one thread, not the build process's threads
+rt_nthreads_cap(n::Int) = min(n, Threads.nthreads())
+function rt_threads_guarded(n::Int)
+    nt = Threads.nthreads()
+    nt > 1 && return (n + sum(fetch, [Threads.@spawn(1) for _ in 2:nt]), 0)
+    return (n, rt_nthreads_cap(8))
+end
 rt_sys(x::Int) = (Sys.CPU_THREADS + x, Sys.WORD_SIZE, Sys.KERNEL === :Linux, Sys.ARCH === :aarch64, Sys.islinux(), Sys.iswindows())
 rt_lock(x::Int) = (l = ReentrantLock(); lock(l); y = x + islocked(l); unlock(l); (y, islocked(l)))
 
@@ -210,6 +218,7 @@ rt_typeintersect(x::Int) = (typeintersect(x > 0 ? Vector{Int} : Vector, Abstract
     @testset "rt_setround" begin @wtest rt_setround(1.0) end
     @test wasm_run(wcompile(rt_setround_up, (Float64,)), "rt_setround_up", 1.0; rettype=Int) == 1
     @test wasm_run(wcompile(rt_gc_sync, (Int64,)), "rt_gc_sync", Int64(5); rettype=Int64) == 5
+    @test wasm_run(wcompile(rt_threads_guarded, (Int,)), "rt_threads_guarded", 5; rettype=Tuple{Int,Int}) == (5, 1)
     # not compared with native (documented constants)
     for (f, expected) in ((rt_gc_stats, (0, 0, 0, 0, (0, 0), 0)), (rt_cpu, (Cint(1), Cint(1), true)),
                           (rt_threads, (1, 1, 2, 1, true, 0, 1, 1, 1)))
