@@ -183,6 +183,36 @@ function iterated_escaping(i::Int)
     return s + length(kept) + (kept[1] isa Int ? kept[1]::Int : 0)
 end
 
+# Converting the Int member is an identity. Its incoming edge still has
+# the wider union type even though the destination is known to be Int.
+struct Bytes
+    first::Int
+    last::Int
+end
+const WORDS = UInt32[5, 6, 7]
+function converted(i::Int)
+    b = i == 1 ? i : WORDS[i]
+    r = Bytes(b, b - 1)
+    return r.first + 2r.last
+end
+function converted_loop(n::Int)
+    s = 0
+    for k in 1:n
+        b = k == 1 ? k : WORDS[k]
+        s += Bytes(b, 0).first
+    end
+    return s
+end
+function converted_carried(n::Int)
+    s = 0
+    b = n == 1 ? n : WORDS[1]
+    for k in 1:n
+        s += 3s + Bytes(b, 0).first
+        b = k == 2 ? k : WORDS[mod1(k, 3)]
+    end
+    return s + Bytes(b, 0).first
+end
+
 # whether a function compiled for one of `names` boxes a value of type `T` (calls its helper)
 function emits_box(c, names, @nospecialize(T))
     box = get(c.cgm.helpers, (:box, T), nothing)
@@ -228,6 +258,9 @@ end
         @wtest by_name(3, j)
     end
     for k in 1:3
+        @wtest converted(k)
+        @wtest converted_loop(k)
+        @wtest converted_carried(k)
         @wtest escaping(4, k)
         @wtest escaping_narrowed(4, k)
     end
@@ -244,6 +277,9 @@ end
         @test !emits_box(wcompile(f, at), (nameof(f),), Int)
     end
     @test !emits_box(wcompile(iterated_kinds, (Int,)), (:iterated_kinds,), Float64)
+    for f in (converted, converted_loop, converted_carried), T in (Int, UInt32)
+        @test !emits_box(wcompile(f, (Int,)), (nameof(f),), T)
+    end
     @test emits_box(wcompile(iterated_escaping, (Int,)), (:iterated_escaping,), Int)
 end
 

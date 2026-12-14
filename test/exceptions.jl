@@ -461,6 +461,27 @@ end
     @test wcompile(catch_message, (Int,)).cgm.exceptions === :values
 end
 
+# A phi can take a wider input on a path that refines its type.
+# Guard that conversion with the tuple bounds. A full isa check here
+# could introduce a call to throw_isa_unknown in the closed world.
+@testset "narrowing a transfer's value" begin
+    W = WasmCodegen
+    P = Tuple{Vector{T},Vector{T}} where T
+    D = Tuple{Vararg{P}}
+    @test W.narrowing_test_type(D) == Tuple{Vararg{Tuple{Vector,Vector}}}
+    cgm = wcompile(catch_div, (Int, Int)).cgm
+    queued() = any(mi -> mi.def.name === :throw_isa_unknown, keys(cgm.funcs))
+    @test !queued()
+    ctx() = W.FnCtx(cgm, first(values(cgm.funcs)), nothing, W.Builder(cgm.mod,
+                    W.add_func!(cgm.mod, W.helper_name(cgm, "t"), W.ValType[W.jlvalue_ref(cgm.types)], W.ValType[])))
+    let fc = ctx(), v = W.CGVal(Any, W.Boxed, W.LeafVal[0])
+        W.flow_source!(fc, v, W.new_val!(fc, D))
+        @test !queued()
+        W.emit_isa!(fc, v, D)               # Control using the full type.
+        @test queued()
+    end
+end
+
 # backtraces: none in a module (no frames to look up), so code that takes one with an exception runs
 bt_catch(i::Int) = (try error("x$i") catch; length(catch_backtrace()) end)
 bt_here(i::Int) = length(backtrace()) + i

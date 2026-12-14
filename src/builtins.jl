@@ -454,19 +454,14 @@ end
 ## builtins
 
 """
-    emit_builtin!(fc, f, args, typ) -> Union{Nothing,CGVal,MultiVal}
+    emit_builtin!(fc, f, args, typ) -> Union{Nothing,CGVal}
 
 Emit a call of the builtin function `f`.
 """
 function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecialize(typ))
     if f === Core.getfield
-        x = args[1]
+        x = args[1]::CGVal
         idx = args[2]
-        if x isa MultiVal
-            (idx isa CGVal && isconstant(idx)) || unsupported("a dynamic index into results")
-            return x.vals[constant_value(idx)]
-        end
-        x = x::CGVal
         if bad_field_index(idx.typ)
             # (an ordering is checked first natively; of a module, the error is `getglobal`'s)
             (length(args) == 2 || (length(args) == 3 && args[3] isa CGVal && args[3].typ === Bool)) ||

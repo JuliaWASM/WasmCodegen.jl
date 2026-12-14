@@ -171,21 +171,6 @@ end
 
 ## fields by a run-time index (`deepcopy` of a mutable struct, Serialization)
 
-# the statement defining the SSA value `id` in the structured IR `block`, or nothing
-function defining_stmt(block, id::Int)
-    for inst in IRStructurizer.instructions(block)
-        st = inst[:stmt]
-        inst.ssa_idx == id && return st
-        if st isa IRStructurizer.ControlFlowOp
-            for b in IRStructurizer.blocks(st)
-                r = defining_stmt(b, id)
-                r === nothing || return r
-            end
-        end
-    end
-    return nothing
-end
-
 """
 The concrete type of the object `x` (the operand `a`), where the compiler knows it: its type,
 if concrete, or `T` where `a` is `jl_new_struct_uninit(T)` (as `deepcopy` makes the copy of a
@@ -194,10 +179,10 @@ mutable struct before it sets its fields); else `nothing`.
 function exact_type(fc::FnCtx, @nospecialize(a), x::CGVal)
     T = x.typ
     T isa DataType && isconcretetype(T) && return T
-    a isa Core.SSAValue || return nothing
-    st = defining_stmt(fc.sci.entry, a.id)
-    (st isa Expr && st.head === :foreigncall && foreigncall_name(st.args[1]) === :jl_new_struct_uninit) ||
-        return nothing
+    op = a isa R.Value ? R.defining_op(fc.ir, a) : nothing
+    (op !== nothing && R.kind(fc.ir, op) == k"julia.foreigncall") || return nothing
+    st = R.statement(fc.ir, op)
+    foreigncall_name(st.args[1]) === :jl_new_struct_uninit || return nothing
     c = operand(fc, st.args[6])
     (c isa CGVal && isconstant(c) && constant_value(c) isa DataType) || return nothing
     return constant_value(c)

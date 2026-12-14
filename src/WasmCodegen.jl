@@ -3,7 +3,7 @@
 
 A compiler of Julia programs to WebAssembly (with the GC proposal), working like juliac:
 from entry points, the closed world of code they run is collected with Julia's own
-inference, structured (IRStructurizer.jl), compiled to Wasm (WasmBuilder.jl), and the
+inference, structured (RegionIR.jl), compiled to Wasm (WasmBuilder.jl), and the
 objects it refers to are serialized into the module.
 """
 module WasmCodegen
@@ -12,9 +12,9 @@ using WasmBuilder
 using WasmBuilder: Inst, Func, Global, WModule, TypeRef, RefType, ValType, StorageType,
                    PackedType, FieldType, StructType, ArrayType, SubType, Builder, emit!,
                    typedef, is_unreachable
-import IRStructurizer
 import Binaryen_jll
-using IRStructurizer: StructuredIRCode
+import RegionIR as R
+using RegionIR: @k_str
 
 const CC = Base.Compiler
 

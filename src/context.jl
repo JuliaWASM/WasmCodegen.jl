@@ -76,11 +76,10 @@ Base.@kwdef struct Config
     by default a multiply and an add, as scalar `muladd` is, deterministic and for hosts without
     relaxed SIMD."
     relaxed_simd::Bool = false
-    "The structured IR of each function is kept for the session (the process) and reused by every
-    later compilation that has the same function: keyed by its CodeInstance and the module's
-    exception mode. Pays off when compilations share code, e.g. a solver compiled for many models
-    behind a model-independent interface. Emission only reads the structured IR, so it is reused
-    as it is. See `ir_cache_stats`, `empty_ir_cache!`."
+    "Cache structured IR by CodeInstance and exception mode for the life of the process.
+    This saves work when compiling the same solver for several models. Emitting a
+    function locks its cache entry because even queries can update RegionIR's caches.
+    See `ir_cache_stats` and `empty_ir_cache!`."
     ir_cache::Bool = false
     "A line on stderr at the end of each phase of the compilation (collecting the world, emitting
     the functions, finishing the module, writing, validating and optimizing it), with what it
@@ -157,65 +156,45 @@ end
 layout(cgm::CGModule, @nospecialize(T)) = layout(cgm.types, T)
 valtypes(cgm::CGModule, @nospecialize(T)) = valtypes(cgm.types, T)
 
-"""
-    LoopTarget
-
-An enclosing loop: the depths of its labels (`exit`: the block around the loop; `cont`:
-the loop itself), and the locals of its carried values and results.
-"""
-struct LoopTarget
-    exit::Int
-    cont::Int
-    carries::Vector{FlowVal}
-    results::Vector{FlowVal}
+"Representation choices shared by the analyses and the emitter."
+struct Uses
+    "Pointer carries that retain their initial array as origin."
+    ptrcarries::Set{R.Value}
+    "Union members for tuple fields read at a runtime index."
+    splitfields::Dict{R.Value,Vector{Any}}
+    "Union members held in separate locals for each split value."
+    split::Dict{R.Value,Vector{Any}}
 end
-
-"""
-    TryTarget
-
-An enclosing `try` body: the depth of the label after the `try`, and the locals of its
-results (which a `LeaveOp` assigns before branching there).
-"""
-struct TryTarget
-    exit::Int
-    results::Vector{FlowVal}
-end
+Uses() = Uses(Set{R.Value}(), Dict{R.Value,Vector{Any}}(), Dict{R.Value,Vector{Any}}())
 
 """
     FnCtx
 
-The state of emitting one function: its structured IR, the builder, the value of each
-argument, statement and block argument, the enclosing loops and the label depth.
+State for emitting one function. Track SSA values by handle and branch targets by
+their enclosing operations. Label depth determines the relative index for Wasm `br`.
 """
 mutable struct FnCtx
     cgm::CGModule
     info::FuncInfo
-    sci::Any
+    "The function's IR (`nothing` for a function the code generator makes itself)."
+    ir::Union{R.IR,Nothing}
     b::Builder
     args::Vector{CGVal}
-    ssavals::Dict{Int,Any}
-    blockargs::Dict{Int,FlowVal}
-    loops::Vector{LoopTarget}
+    "The representation of each IR value emitted so far."
+    vals::R.ValueMap{Union{Nothing,FlowVal}}
     "The number of labels (blocks, loops, ifs) enclosing the current position."
     depth::Int
-    "The results of the enclosing ifs, which `YieldOp`s assign (bottom: not assigned)."
-    yields::Vector{Vector{FlowVal}}
-    "The types of the SSA values of the structured IR."
-    ssatypes::Dict{Int,Any}
-    "The block arguments (loop carries) that are read somewhere."
-    usedargs::Set{Int}
-    "The uses of the SSA values (see `analyze_uses!`)."
-    uses::Any
-    "Whether the destinations of each entry of `yields` are the results of an `if`."
-    yields_if::Vector{Bool}
-    "The SSA index of the control flow operation being emitted."
-    opidx::Int
-    "The enclosing `try` bodies."
-    tries::Vector{TryTarget}
-    "The handler arguments upsilon statements assign, by statement."
-    upsilons::Dict{Int,CGVal}
+    uses::Uses
+    "Exit labels for `break` and the locals that receive the results."
+    exits::Dict{R.Op,Int}
+    results::Dict{R.Op,Vector{FlowVal}}
+    "Operations targeted by a `break` in the emitted code."
+    broken::Set{R.Op}
+    "Loop labels for `continue` and the locals that receive the next iteration's arguments."
+    conts::Dict{R.Op,Int}
+    carries::Dict{R.Op,Vector{FlowVal}}
     "The local holding the current exception at each `try` (for `pop_exception`)."
-    excsaved::Dict{Int,Int}
+    excsaved::Dict{R.Op,Int}
     "The byte views of pointer owners, by owner local (see `byte_view!`)."
     byteviews::Dict{Int,NTuple{4,Int}}
     "The typed views of pointer owners, by (owner local, storage): (the owner they were made for,
@@ -225,10 +204,10 @@ mutable struct FnCtx
     v128s::Dict{Vector{Int},Int}
 end
 
-FnCtx(cgm::CGModule, info::FuncInfo, sci, b::Builder, args::Vector{CGVal}=CGVal[]) =
-    FnCtx(cgm, info, sci, b, args, Dict{Int,Any}(), Dict{Int,FlowVal}(), LoopTarget[], 0,
-          Vector{FlowVal}[], Dict{Int,Any}(), Set{Int}(), Uses(), Bool[], 0, TryTarget[],
-          Dict{Int,CGVal}(), Dict{Int,Int}(), Dict{Int,NTuple{4,Int}}(),
+FnCtx(cgm::CGModule, info::FuncInfo, ir, b::Builder, args::Vector{CGVal}=CGVal[]) =
+    FnCtx(cgm, info, ir, b, args, R.ValueMap{Union{Nothing,FlowVal}}(nothing), 0, Uses(), Dict{R.Op,Int}(),
+          Dict{R.Op,Vector{FlowVal}}(), Set{R.Op}(), Dict{R.Op,Int}(), Dict{R.Op,Vector{FlowVal}}(),
+          Dict{R.Op,Int}(), Dict{Int,NTuple{4,Int}}(),
           Dict{Tuple{Int,StorageType},NTuple{4,Int}}(), Dict{Vector{Int},Int}())
 
 layout(fc::FnCtx, @nospecialize(T)) = layout(fc.cgm.types, T)

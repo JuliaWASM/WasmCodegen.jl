@@ -393,7 +393,61 @@ function rg_ptr_store_checked(b::Bool, n::Int)
     return Int(UInt(a[1]))
 end
 
+# A non-Boolean branch condition throws a TypeError that a handler can catch.
+const RG_ANYS = Any[true, false, 1]
+rg_truth(i::Int) = (x = RG_ANYS[i]; x ? 1 : 2)
+
+rg_truth_catch(i::Int) = try RG_ANYS[i] ? 1 : 2 catch; -1 end
+function rg_truth_error(i::Int)
+    try
+        return RG_ANYS[i] ? 1 : 2
+    catch e
+        return e isa TypeError && e.func === :if && e.expected === Bool && e.got === RG_ANYS[i] ? -1 : -2
+    end
+end
+
+# Exercise both paths on valid input and inspect the generated calls below.
+const RG_VEC = [3, 4, 5]
+rg_inbounds(i::Int) = @inbounds RG_VEC[i]
+rg_checked(i::Int) = RG_VEC[i]
+# Pkg.test can force bounds checks even under @inbounds. Compile in a fresh
+# process with normal bounds checking to test elimination of the dead path.
+const RG_BOUNDS_CODE = """
+    using WasmCodegen
+    const V = [3, 4, 5]
+    inb(i::Int) = @inbounds V[i]
+    chk(i::Int) = V[i]
+    throws_bounds(f) = any(mi -> mi.def isa Method && mi.def.name === :throw_boundserror,
+                           keys(WasmCodegen.compile(f, (Int,)).cgm.funcs))
+    print(throws_bounds(inb), " ", throws_bounds(chk))
+    """
+
 @testset "regressions" begin
+    for i in 1:3
+        @wtest rg_truth(i)
+        @wtest rg_truth_catch(i)
+        @wtest rg_truth_error(i)
+    end
+    for f in (rg_inbounds, rg_checked)
+        @wtest f(2)
+    end
+    @test read(`$(Base.julia_cmd()) --startup-file=no --check-bounds=auto
+                --project=$(Base.active_project()) -e $RG_BOUNDS_CODE`, String) == "false true"
+    # Inference folds away a known non-Boolean branch. Build the check directly
+    # to verify that Int32 fails even though both types lower to i32.
+    let W = WasmCodegen, R = WasmCodegen.R, cgm = wcompile(rg_truth, (Int,)).cgm
+        ir = R.IR(Any[Any, Int32])
+        b = R.Builder(ir)
+        x = R.arguments(ir, R.ROOT)[2]
+        for c in (x, R.Literal(Int32(1)))
+            op = R.add!(b, WasmCodegen.R.k"julia.check_bool", c; types = (Bool,))
+            fc = W.FnCtx(cgm, first(values(cgm.funcs)), ir, W.Builder(cgm.mod,
+                         W.add_func!(cgm.mod, W.helper_name(cgm, "t"), W.ValType[W.I32], W.ValType[])))
+            fc.vals[x] = W.CGVal(Int32, W.Inline, W.LeafVal[0])
+            W.emit_check_bool!(fc, op)
+            @test fc.vals[R.result(ir, op)].kind === W.Bottom && W.is_unreachable(fc.b)
+        end
+    end
     @wtest rg_unionfield(true, true)
     @wtest rg_unionfield(false, false)
     @wtest rg_mutablefield(false, 2.5)

@@ -114,66 +114,66 @@ function emit_the_exception!(fc::FnCtx)
     return pop_val!(fc, Any)
 end
 
-"`Expr(:pop_exception, %t)`: the current exception back to the one at the `try` `%t`."
-function emit_pop_exception!(fc::FnCtx, t)
-    saved = t isa Core.SSAValue ? get(fc.excsaved, t.id, nothing) : nothing
-    saved === nothing && return nothing
+"Restore the exception saved on entry to the named `try`."
+function emit_pop_exception!(fc::FnCtx, op::R.Op)
+    t = R.operand(fc.ir, op, :handler)::R.Token
+    saved = get(fc.excsaved, t.op, nothing)
+    saved === nothing && return
     emit!(fc.b, :local_get, saved)
     emit!(fc.b, :global_set, current_exception_global!(fc.cgm))
-    return nothing
+    return
 end
 
 """
-    bind_handler_args!(fc, block)
-
-Give the arguments of the handlers of the `try`s in `block` their locals, and record the
-upsilon statements that assign them (they may come before the `try`, so this is done for
-the whole function first): an argument holds the value of the last of its upsilons that
-ran when the handler runs.
+Allocate locals for a handler's cell using its inferred content type. Stores
+can precede the `try`. A throw leaves the latest values in those locals.
 """
-function bind_handler_args!(fc::FnCtx, block)
-    for inst in IRStructurizer.instructions(block)
-        st = inst[:stmt]
-        st isa IRStructurizer.ControlFlowOp || continue
-        if st isa IRStructurizer.TryOp && st.handler !== nothing
-            for (k, a) in enumerate(st.handler.args)
-                v = new_val!(fc, CC.widenconst(a.type))
-                fc.blockargs[a.id] = v
-                k <= length(st.upsilons) || continue
-                for u in st.upsilons[k]
-                    fc.upsilons[u] = v
-                end
-            end
-        end
-        foreach(b -> bind_handler_args!(fc, b), IRStructurizer.blocks(st))
+emit_cell!(fc::FnCtx, op::R.Op) =
+    (c = R.result(fc.ir, op); fc.vals[c] = new_val!(fc, R.cell_content(fc.ir, c)))
+
+"""
+Copy the cell into fresh locals so a later store cannot change the result.
+The read can have a narrower type than the cell.
+"""
+function emit_cell_get!(fc::FnCtx, op::R.Op)
+    ir = fc.ir
+    s = operand(fc, R.operand(ir, op, :cell))
+    v = R.result(ir, op)
+    T = static_type(fc, v)
+    if s.kind === Bottom
+        fc.vals[v] = s
+        return
     end
+    res = new_val!(fc, T)
+    assign!(fc, res, narrowed_value!(fc, s, T))
+    fc.vals[v] = res
+    return
 end
 
 """
-    upsilon_test_type(T)
+    narrowing_test_type(T)
 
-The type an upsilon's value is tested against for a handler argument of type `T`: `T`, but each
-tuple type with type variables in it that `isa` tests a tuple's elements against (`T`, a member
-of a union, an element of a tuple type, a `Vararg`'s) and whose test may be the closed world's
-error (`Runtime.throw_isa_unknown`: not one the elements' types decide, `tuple_datatype`,
-`bound_tuple_shape`) replaced by the tuple type its variables' bounds make
-(`tuple_bounds_type`). Every value of `T` is of it, and its test is never that error.
+Choose a nonthrowing test for a cell store or an edge into a narrower phi.
+For some tuple types with type variables, the closed world cannot decide
+`isa` from the element types and would call `Runtime.throw_isa_unknown`.
+Test the variables' bounds instead. This accepts every value of `T` but can
+also accept tuples that violate a relationship between type variables.
 """
-function upsilon_test_type(@nospecialize(T))
-    T isa Union && return Union{upsilon_test_type(T.a),upsilon_test_type(T.b)}
+function narrowing_test_type(@nospecialize(T))
+    T isa Union && return Union{narrowing_test_type(T.a),narrowing_test_type(T.b)}
     test(P) = P isa Core.TypeofVararg ?
-        (isdefined(P, :N) ? Vararg{upsilon_test_type(P.T),P.N} : isdefined(P, :T) ? Vararg{upsilon_test_type(P.T)} : P) :
-        P isa Type ? upsilon_test_type(P) : P
+        (isdefined(P, :N) ? Vararg{narrowing_test_type(P.T),P.N} : isdefined(P, :T) ? Vararg{narrowing_test_type(P.T)} : P) :
+        P isa Type ? narrowing_test_type(P) : P
     if T isa UnionAll
         has_tuple_members(T) || return T
         U = Base.unwrap_unionall(T)
-        U isa Union && return Union{upsilon_test_type(Base.rewrap_unionall(U.a, T)),
-                                    upsilon_test_type(Base.rewrap_unionall(U.b, T))}
+        U isa Union && return Union{narrowing_test_type(Base.rewrap_unionall(U.a, T)),
+                                    narrowing_test_type(Base.rewrap_unionall(U.b, T))}
         D = tuple_datatype(T)
         if D === nothing
             sh = bound_tuple_shape(T)
-            (sh === nothing || !all(v -> upsilon_test_type(v.ub) == v.ub, sh.vars)) &&
-                return upsilon_test_type(tuple_bounds_type(T))
+            (sh === nothing || !all(v -> narrowing_test_type(v.ub) == v.ub, sh.vars)) &&
+                return narrowing_test_type(tuple_bounds_type(T))
             # (decided by its elements' types: its variables' elements, by bounds whose tests
             # are, and its other members, which have none of its variables)
             return Base.rewrap_unionall(Tuple{Any[test(P) for P in U.parameters]...}, T)
@@ -185,28 +185,25 @@ function upsilon_test_type(@nospecialize(T))
 end
 
 """
-An upsilon: its value assigned to the handler argument it feeds, if it is of the argument's
-type. The argument's type is what the handler can see, and a value assigned after the try's
-last statement that may throw is one it never sees, so it may be of another type (the value a
-`return` passes through a `finally` feeds the catch's argument, of type `Union{}`). As natively
-(`emit_upsilonnode`'s stores, which allow mismatches), such a value is not assigned: never
-where it cannot be of the argument's type, else only where a test finds it is.
+Store a value only if the handler can observe it. A write after the last
+operation that can throw may fall outside the inferred cell type. As in
+Julia's `emit_upsilonnode`, skip incompatible stores. A missing input
+requires no store because Julia tracks definedness separately.
 """
-function emit_upsilon!(fc::FnCtx, idx::Int, u::Core.UpsilonNode)
-    dst = get(fc.upsilons, idx, nothing)
-    (dst === nothing || dst.kind === Bottom || !isdefined(u, :val)) && return
-    v = operand(fc, u.val)
+function emit_cell_set!(fc::FnCtx, op::R.Op)
+    ir = fc.ir
+    dst = operand(fc, R.operand(ir, op, :cell))
+    vs = R.operands(ir, op, :value)
+    (dst.kind === Bottom || isempty(vs)) && return
+    v = operand(fc, only(vs))
     S, T = v.typ, dst.typ
     if !(S <: T)
         typeintersect(S, T) === Union{} && return
-        # (a value tested by its type: an object, a tuple of unknown length, a tuple of unions;
-        # against a tuple type with type variables whose test of a tuple of a type the module
-        # does not have may be the closed world's error, an exception the program has not, by
-        # the variables' bounds. A limitation: a value of the bounds that is not of such a type
-        # is assigned, and its conversion traps)
+        # A tuple that satisfies the bounds but fails the full type relation
+        # can still trap on conversion. See narrowing_test_type.
         l = layout(fc, S)
         if (v.kind === Boxed && (l.wtype == fc.cgm.types.jlvalue || l.elements !== nothing)) || is_union_tuple(S)
-            t = emit_isa!(fc, v, upsilon_test_type(T))
+            t = emit_isa!(fc, v, narrowing_test_type(T))
             if !isconstant(t)
                 push_val!(fc, t)
                 if!(fc.b)
@@ -221,7 +218,7 @@ function emit_upsilon!(fc::FnCtx, idx::Int, u::Core.UpsilonNode)
 end
 
 """
-    emit_cfop!(fc, op::TryOp, typ)
+    emit_try!(fc, op)
 
     block \$exit
       block \$handler (result exception)
@@ -234,34 +231,31 @@ end
       handler           ;; yield: results assigned
     end
 
-A body leaves through its yield, or a `LeaveOp` from a nested region (a branch to
-`\$exit`). The current exception at the `try` is kept for `pop_exception`. A `try` without
-handler (a scope) is a block; so is every `try` where nothing catches (its handler was
-dropped).
+A branch out of `try_table` removes the handler. Julia's `pop_exception`
+restores the exception saved on entry. If the operation only sets a scope
+or the module has no handlers, emit a plain block.
 """
-function emit_cfop!(fc::FnCtx, op::IRStructurizer.TryOp, @nospecialize(typ))
-    rtypes = result_types(typ)
-    results = FlowVal[result_val!(fc, fc.opidx, i, rtypes[i]) for i in eachindex(rtypes)]
-    catches = op.handler !== nothing && fc.cgm.exceptions !== :none
+function emit_try!(fc::FnCtx, op::R.Op)
+    ir = fc.ir
+    rs = R.results(ir, op)
+    results = slot_vals!(fc, rs)
+    fc.results[op] = results
+    catches = length(R.regions(ir, op)) == 2 && fc.cgm.exceptions !== :none
     cgm = fc.cgm
     if catches
         exc = current_exception_global!(cgm)
         saved = new_local!(fc, jlvalue_ref(cgm.types))
         emit!(fc.b, :global_get, exc)
         emit!(fc.b, :local_set, saved)
-        fc.excsaved[fc.opidx] = saved
+        fc.excsaved[op] = saved
     end
-    block!(fc.b); exit = open_label!(fc)
+    block!(fc.b); exit = fc.exits[op] = open_label!(fc)
     if catches
         block!(fc.b, jlvalue_ref(cgm.types)); open_label!(fc)
         try_table!(fc.b, :empty, [(0, exception_tag!(cgm), 0)]); open_label!(fc)
     end
-    push!(fc.tries, TryTarget(exit, results))
-    push!(fc.yields, results); push!(fc.yields_if, false)
-    emit_region!(fc, op.body)
-    pop!(fc.yields); pop!(fc.yields_if)
-    pop!(fc.tries)
-    is_unreachable(fc.b) || br!(fc.b, br_depth(fc, exit))
+    emit_region!(fc, R.region(ir, op, :body))
+    is_unreachable(fc.b) || (br!(fc.b, br_depth(fc, exit)); push!(fc.broken, op))
     if catches
         end!(fc.b); close_label!(fc)
         unreachable!(fc.b)
@@ -273,10 +267,8 @@ function emit_cfop!(fc::FnCtx, op::IRStructurizer.TryOp, @nospecialize(typ))
             push_val!(fc, convert_repr(fc, const_value(fc, nothing), Any))
         end
         emit!(fc.b, :global_set, exc)
-        push!(fc.yields, results); push!(fc.yields_if, false)
-        emit_region!(fc, op.handler)
-        pop!(fc.yields); pop!(fc.yields_if)
+        emit_region!(fc, R.region(ir, op, :handler))
     end
-    end!(fc.b); close_label!(fc)
-    return MultiVal(results)
+    end_structured!(fc, op, !is_unreachable(fc.b))
+    bind_vals!(fc, rs, results)
 end

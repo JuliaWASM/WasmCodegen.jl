@@ -266,10 +266,10 @@ output with Node's and native Julia's.
   ([DESIGN.md](DESIGN.md) §1).
 - **Collecting.** `Core.Compiler.compile!` with a Wasm interpreter, as juliac's
   `typeinf_ext_toplevel` does, so the code compiled is the code juliac compiles.
-- **Structuring.** Each function's IR is turned into structured control flow by
-  [IRStructurizer.jl](https://github.com/maleadt/IRStructurizer.jl), with structured exception
-  handling (`exceptions = :structured`). Until a release has it, `Project.toml` installs it
-  from a commit of its main branch.
+- **Structuring.** [RegionIR.jl](https://github.com/JuliaCompilers/RegionIR.jl)
+  recovers loops, branches and exception handlers. Its `:exits` profile maps nested
+  exits directly to Wasm branches. Until registration, `[sources]` tracks RegionIR's
+  `main` branch.
 - **Emitting.** Values follow JuliaCodegen.jl's representations. Isbits values are inline
   (Wasm locals, multi-value returns), everything else is a WasmGC object with a type tag.
   `Memory` is a Wasm array, and Base's `Array` code compiles from its Julia source.
