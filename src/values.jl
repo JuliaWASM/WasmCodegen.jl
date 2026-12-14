@@ -79,13 +79,3 @@ end
 
 "The value of a block argument or of a result of a control flow operation."
 const FlowVal = Union{CGVal,SplitUnion}
-
-"""
-    MultiVal
-
-The results of a structured control flow operation (an `if` or a loop), read with
-`getfield(op, i)`.
-"""
-struct MultiVal
-    vals::Vector{FlowVal}
-end

@@ -104,7 +104,7 @@ end
     ir.stmts.stmt[k] = Core.GotoNode(999)
     err = try WasmCodegen.structurize_or_unsupported(ir) catch e; e end
     @test err isa WasmCodegen.Unsupported
-    @test startswith(sprint(showerror, err), "WasmCodegen: unsupported: structurizing the IR: BoundsError")
+    @test startswith(sprint(showerror, err), "WasmCodegen: unsupported: structurizing the IR: ImportError")
 
     # the result of a statement that cannot be converted to its type, in a statement with an
     # instance of a huge signature

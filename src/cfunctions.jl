@@ -180,7 +180,7 @@ function emit_cfunction!(fc::FnCtx, ex::Expr, @nospecialize(typ))
     typ === Ptr{Cvoid} || unsupported("a cfunction of a closure value (a ", typ, ")")
     f = ex.args[2]
     f isa QuoteNode && (f = f.value)
-    if f isa Core.SSAValue || f isa Core.Argument || f isa GlobalRef
+    if f isa R.Value || f isa GlobalRef
         c = operand(fc, f)
         (c isa CGVal && isconstant(c)) || unsupported("a cfunction of a function value not known at compile time")
         f = constant_value(c)

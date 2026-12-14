@@ -26,7 +26,7 @@ collect: CC.compile! under WasmInterpreter    ── juliac's typeinf_ext_toplev
   │  (native inference; target fact: have_fma = false)
   │  check: juliac's trim verifier, on the native interpreter (trim_check)
   ▼
-per function: CodeInfo → IRCode → prepare → StructuredIRCode (IRStructurizer.jl)
+per function: CodeInfo → IRCode → prepare → structured IR (RegionIR.jl, `:exits`)
   │  prepare: exceptions as the program uses them, drop unused type computations
   ▼
 emit: walk the structured IR → WasmBuilder (validating builder)
@@ -161,36 +161,38 @@ them to traps where they are, as `juliac --trim=unsafe`.
 
 ## 3. Structured IR
 
-IRStructurizer recovers `IfOp`/`WhileOp`/`LoopOp` regions with block arguments; Wasm
-control flow is structured, so the lift is direct:
+[RegionIR.jl](https://github.com/JuliaCompilers/RegionIR.jl) recovers nested
+regions from Julia's control-flow graph. Its `:exits` profile preserves branches
+to enclosing operations, which Wasm can express directly.
 
-| Structured op | Wasm |
+| Operation | Wasm |
 |---|---|
-| `IfOp` with `YieldOp`s | `if` with result locals assigned in each arm |
-| `LoopOp` (`ContinueOp`/`BreakOp`) | `block $exit (loop $cont ...)` |
-| `WhileOp` (before/`ConditionOp`/after) | `block (loop before (if !cond results br exit) after br loop)` |
-| `ReturnNode` | `return` |
+| `core.if` | `if` with result locals assigned on each path that completes it |
+| `core.block` (a label) | `block $exit ... end` |
+| `core.loop` | `block $exit (loop $cont ...)` |
+| `core.break` | assign the results, then branch to the target's exit label |
+| `core.continue` | assign the loop arguments, then branch to its loop label |
+| `core.return` | `return` |
 
-Loops are not promoted to counting `ForOp`s (`promote = false`): a `ForOp` has neither the
-signedness of the comparison it came from (`ult_int`) nor room for an inclusive bound at
-`typemax`, and gains nothing on Wasm. Carried values are assigned in parallel (all values
-pushed, then all locals set). Results of control-flow ops are lists of values read by
-`getfield(op, i)`.
+Wasm has one loop construct, so the emitter keeps each loop's own exit tests.
+A nested region reads visible outer values directly. A `yield` or `break`
+supplies the results of the operation it completes. Each live result or loop
+argument has its own locals. Assignments are parallel. Push all sources before
+setting any locals so a backedge can swap two values.
 
-The structured form threads values through every `if` on the path between a definition
-and a merge (a phi of Julia's IR becomes results of each enclosing `if`): JuliaSyntax's
-`parse_call_chain` has 1,511 `if`s with 57,977 results. Three rules keep that from turning
-into copies, all exact:
+For a constant branch, emit only the selected arm. If no path falls through
+or branches to the end of an operation, skip the rest of the region. This
+eliminates dead bounds checks under `@inbounds` with `--check-bounds=auto`.
 
-- **Aliasing.** A result that each arm yields as the same value, or as undefined, is that
-  value: no locals, no copies (Wasm locals live in the whole function, and an undefined
-  result is not read). An undefined value is never stored.
-- **Destination passing.** A result of a control-flow op that only goes to the yield ending
-  its block, to the enclosing `if`'s result, is assigned there directly: a chain of nested
-  merges shares one set of locals. (Never to a loop's carries, which the loop reads.)
-- **Dead carries.** A loop carry nothing reads has no locals. IRStructurizer's
-terminator type check is stricter than Julia's IR (a phi's edge value may be wider than
-the phi when a branch narrowed it), so that one validation is skipped.
+Julia can infer a narrower type for a phi than for an incoming value. For
+example, `x === nothing ? a : x` rules out `nothing` on the second path.
+Guard casts and unboxing of generic references against nulls and type
+mismatches. When the destination type selects one member of a split
+union (§4), use that member directly.
+
+If inference cannot prove that a condition is a `Bool`, `julia.check_bool`
+checks it at run time. A non-Boolean condition raises a Julia `TypeError`
+that the program can catch.
 
 **Exceptions** (`exceptions.jl`) are Wasm's: one tag, whose payload is the exception
 object, `throw`, and `try_table`. What a program needs is decided for its closed world:
@@ -210,7 +212,7 @@ object, `throw`, and `try_table`. What a program needs is decided for its closed
   runtime functions (`runtime/errors.jl`). Errors Wasm checks itself (a failed cast, an
   array index out of range) remain traps, which no handler catches.
 
-A `TryOp` (IRStructurizer with `exceptions = :structured`) is
+A `core.try` with a handler is
 
     block $exit
       block $handler (result exception)
@@ -220,11 +222,17 @@ A `TryOp` (IRStructurizer with `exceptions = :structured`) is
       current exception := the caught one;  handler (its yield: results)
     end
 
-A `LeaveOp` (an exit of a try body from a nested region) assigns the results and branches
-to `$exit`. Handler arguments (Julia's `PhiC`s) have locals, assigned by their upsilons,
-which may come before the `try`; Wasm locals keep the values a throw left. The current
-exception (`catch e`, `rethrow()`) is a global, set by a handler; `pop_exception` restores
-the value it had at the `try`.
+A branch out of `try_table` removes the handler. A `core.try` without a
+handler, or with a handler dropped during compilation, becomes a block.
+
+A handler reads values through cells. Each cell has locals of its inferred
+content type. Stores can occur before the `try` or inside it. A throw leaves
+the last stored value in those locals. Skip incompatible stores that the
+handler can never observe, for example after the last operation that can
+throw.
+
+The handler sets a global for `catch e` and `rethrow()`. A `pop_exception`
+restores the value saved on entry to the `try` named by its token.
 
 ## 4. Values
 
@@ -657,21 +665,18 @@ thread counts).
 Exports are the entry points under their names, with their leaves as parameters and
 results (`i64` is a JavaScript BigInt).
 
-The code generator emits simple code and `compile` optimizes it with `wasm-opt -O3`
-(`Config(optimize=...)`; the features are listed explicitly: `-all` enables proposals V8
-does not ship). Allocating locals, putting values on the operand stack and inlining small
-helpers are Binaryen's job, which it does far better than a code generator's own passes
-would (JuliaSyntax's parser: 147,000 locals to 3,500). A raw module is not meant to run:
-its large functions have frames of thousands of locals, which overflow the stack of a
-recursive parser. What the code generator does avoid is code `wasm-opt` would have to
-remove at a cost: without the rules of section 3, `wasm-opt` takes 13 times longer on the
-parser (683 s against 53 s) for a worse module, and destination passing halved it again
-(23 s). Most of its time is `simplify-locals` on the largest functions.
+By default `compile` runs `wasm-opt -O3`. The feature list is explicit
+because `-all` enables proposals V8 does not ship. Binaryen handles local
+allocation, stack use and inlining. A raw module can have thousands of
+locals per frame and overflow the stack in recursive code. The emitter
+avoids generating copies for values visible in nested regions (§3).
+Otherwise `simplify-locals` spends much of its time removing those copies.
 
-For the parser, a compile takes about 23 s in `wasm-opt`, 8 s in IRStructurizer, 3 s in
-juliac's verifier and 2 s in the code generator (after Julia's inference, cached across
-compilations). OrdinaryDiffEq's Tsit5 on the Lorenz system runs within about 1.5× of native
-Julia in Node.js; a ModelingToolkit model and the parser run at about native speed.
+Use `Config(progress=true)` to time collection, emission, structuring and
+optimization separately. For the JuliaSyntax parser (`examples/juliasyntax`),
+compile twice in the same process to measure the effect of cached inference.
+OrdinaryDiffEq's Tsit5 on the Lorenz system runs within about 1.5× of native
+Julia in Node.js. A ModelingToolkit model and the parser run at about native speed.
 
 Floating-point results are bit-identical to native Julia built for a CPU without FMA
 (`-C generic`); natively on FMA hardware, `muladd` fuses, so results differ in the last

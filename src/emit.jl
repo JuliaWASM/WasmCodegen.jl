@@ -152,53 +152,62 @@ end
 Emit the body of the function `info` from the structured IR of its method instance.
 """
 function emit_function!(cgm::CGModule, info::FuncInfo)
-    sci = structured_ir(cgm, info.mi)
+    ir, lk = structured_ir(cgm, info.mi)
+    # RegionIR can populate its use index and binding caches during emission.
+    lk === nothing ? emit_function!(cgm, info, ir) : @lock lk emit_function!(cgm, info, ir)
+end
+
+function emit_function!(cgm::CGModule, info::FuncInfo, ir::R.IR)
     b = Builder(cgm.mod, info.func)
-    fc = FnCtx(cgm, info, sci, b)
-    collect_ssatypes!(fc.ssatypes, sci.entry)
-    analyze_uses!(fc, sci.entry)
-    analyze_ptr_carries!(fc, sci.entry)
-    analyze_split_unions!(fc, sci.entry)
+    fc = FnCtx(cgm, info, ir, b)
+    transfers = R.transfers(ir)
+    analyze_ptr_carries!(fc, transfers)
+    analyze_split_unions!(fc, transfers)
     bind_arguments!(fc)
     bind_ptr_views!(fc)
-    bind_handler_args!(fc, sci.entry)
-    emit_block!(fc, sci.entry)
+    emit_region!(fc, R.ROOT)
     is_unreachable(b) || unreachable!(b)
     entry_ptr_views!(fc)
     finish!(b)
     return info
 end
 
-"The structured IR of `mi` in the module's exception mode: from the session's cache with `ir_cache`."
+"""
+    structured_ir(cgm, mi) -> (ir, lock)
+
+Return the structured IR for this method and exception mode. With `ir_cache`
+enabled, callers must hold the entry's lock while reading the IR. Otherwise
+each caller owns a fresh IR and the lock is `nothing`.
+"""
 function structured_ir(cgm::CGModule, mi::Core.MethodInstance)
-    cgm.config.ir_cache || return structurize_timed(cgm, mi)
+    cgm.config.ir_cache || return (structurize_timed(cgm, mi), nothing)
     key = (first(cgm.world.sources[mi]), cgm.exceptions)
-    sci = @lock IR_CACHE_LOCK begin
-        sci = get(IR_CACHE, key, nothing)
-        sci === nothing || (IR_CACHE_STATS.hits += 1)
-        sci
+    entry = @lock IR_CACHE_LOCK begin
+        entry = get(IR_CACHE, key, nothing)
+        entry === nothing || (IR_CACHE_STATS.hits += 1)
+        entry
     end
-    sci === nothing || return sci
-    # structurized outside the lock: compilations missing the same function at once each do it
+    entry === nothing || return entry
+    # Allow simultaneous misses to do duplicate work without blocking unrelated lookups.
     t = time_ns()
-    sci = structurize_timed(cgm, mi)
+    entry = (structurize_timed(cgm, mi), ReentrantLock())
     @lock IR_CACHE_LOCK begin
         IR_CACHE_STATS.misses += 1
         IR_CACHE_STATS.miss_ns += time_ns() - t
-        IR_CACHE[key] = sci
+        IR_CACHE[key] = entry
     end
-    return sci
+    return entry
 end
 
 structurize_prepared(cgm::CGModule, mi::Core.MethodInstance) =
     structurize_or_unsupported(prepare_ir(cgm.world, mi, cgm.exceptions))
 
-"`structurize(ir)`, where an error of the structurizer is an unsupported construct."
+"Report unsupported Julia IR to the caller. Propagate internal errors."
 function structurize_or_unsupported(ir::CC.IRCode)
     try
         structurize(ir)
     catch err
-        err isa Unsupported && rethrow()
+        err isa Union{R.ImportError,R.LiftError} || rethrow()
         unsupported("structurizing the IR: ", limited_sprint(showerror, err))
     end
 end
@@ -213,8 +222,8 @@ function structurize_timed(cgm::CGModule, mi::Core.MethodInstance)
     end
 end
 
-# (CodeInstance, exception mode) => structured IR, for the session (`Config(ir_cache = true)`);
-# it and its counters are shared by compilations on other threads, under `IR_CACHE_LOCK`
+# (CodeInstance, exception mode) => (structured IR, its lock), for the session
+# Guard the shared table and counters separately from each cached IR.
 const IR_CACHE = IdDict{Any,Any}()
 const IR_CACHE_LOCK = ReentrantLock()
 mutable struct IRCacheStats
@@ -236,19 +245,9 @@ function empty_ir_cache!()
     nothing
 end
 
-# Julia's IR does not require the values of a phi on an edge to be of the phi's type (a
-# branch on a type test narrows them), which IRStructurizer's terminator validation
-# requires of the yields replacing phis: validate everything else.
-# Loops stay `LoopOp`s, with their own exit conditions (`promote=false`: no `WhileOp` or
-# `ForOp` is made): promoting them gains nothing on Wasm, and a `ForOp` has neither the
-# signedness of the comparison it came from (`ult_int`) nor room for an inclusive bound at
-# `typemax`
-function structurize(ir::CC.IRCode)
-    sci = StructuredIRCode(ir; validate=false, promote=false, exceptions=:structured)
-    IRStructurizer.validate_scf(sci.entry)
-    IRStructurizer.validate_no_phis(sci.entry)
-    return sci
-end
+# Wasm branches can target enclosing labels directly. Keep each loop's own
+# exit tests and let nested operations read visible values where they are defined.
+structurize(ir::CC.IRCode) = R.structurize(ir; profile = :exits)
 
 function bind_arguments!(fc::FnCtx)
     p = 0
@@ -262,26 +261,29 @@ function bind_arguments!(fc::FnCtx)
             p += n
         end
     end
+    fc.ir === nothing && return
+    for (a, v) in zip(R.arguments(fc.ir, R.ROOT), fc.args)
+        fc.vals[a] = v
+    end
 end
 
 ## the walk
 
 """
-    operand(fc, x) -> Union{CGVal,MultiVal}
+    operand(fc, x) -> FlowVal
 
-The value of the operand `x` of a statement.
+Read an operand from `R.operands` or a reconstructed Julia statement.
+The latter already unwraps literals.
 """
 function operand(fc::FnCtx, @nospecialize(x))
-    if x isa Core.SSAValue
-        v = get(fc.ssavals, x.id, nothing)
-        v === nothing && unsupported("a use of the undefined SSA value %", x.id)
+    if x isa R.Value
+        v = fc.vals[x]
+        v === nothing && unsupported("a use of the undefined value ", x)
         return v
-    elseif x isa Core.Argument
-        return fc.args[x.n]
-    elseif x isa IRStructurizer.BlockArgument
-        return fc.blockargs[x.id]
-    elseif x isa IRStructurizer.Undef
-        return undef_val(fc, x.type)
+    elseif x isa R.Literal
+        return operand(fc, x.value)
+    elseif x isa R.Absent
+        unsupported("a use of an absent value")
     elseif x isa GlobalRef
         c = const_global(fc.cgm.world.world, x.mod, x.name)
         c === nothing || return const_value(fc, something(c))
@@ -328,78 +330,92 @@ function convert_result(fc::FnCtx, res::CGVal, @nospecialize(stmt), @nospecializ
     end
 end
 
-"Emit the statements of `block` and its terminator."
-function emit_block!(fc::FnCtx, block)
-    for inst in IRStructurizer.instructions(block)
+"Emit the operations of the region `r`, its terminator last."
+function emit_region!(fc::FnCtx, r::R.Region)
+    ir = fc.ir
+    for op in R.ops(ir, r)
         is_unreachable(fc.b) && return
-        idx = inst.ssa_idx
-        stmt = inst[:stmt]
-        typ = CC.widenconst(inst[:type])
-        if stmt isa IRStructurizer.ControlFlowOp
-            fc.opidx = idx
-            fc.ssavals[idx] = emit_cfop!(fc, stmt, typ)
-        elseif stmt isa Core.UpsilonNode
-            emit_upsilon!(fc, idx, stmt)
-        else
-            res = emit_stmt_or_trap!(fc, stmt, typ, idx)
+        k = R.kind(ir, op)
+        if k == k"core.if"
+            emit_if!(fc, op)
+        elseif k == k"core.loop"
+            emit_loop!(fc, op)
+        elseif k == k"core.block"
+            emit_block!(fc, op)
+        elseif k == k"core.try"
+            emit_try!(fc, op)
+        elseif R.isterminator(k)
+            emit_terminator!(fc, op, k)
+        elseif k == k"core.cell"
+            emit_cell!(fc, op)
+        elseif k == k"core.cell_set"
+            emit_cell_set!(fc, op)
+        elseif k == k"core.cell_get"
+            emit_cell_get!(fc, op)
+        elseif k == k"julia.pop_exception"
+            emit_pop_exception!(fc, op)
+        elseif k == k"julia.check_bool"
+            emit_check_bool!(fc, op)
+        elseif R.hasstatement(k)
+            v = R.result(ir, op)
+            typ = static_type(fc, v)
+            stmt = R.statement(ir, op)
+            res = emit_stmt_or_trap!(fc, stmt, typ, v)
             if res !== nothing
                 if res isa CGVal && res.kind !== Bottom && typ !== Union{}
                     res = convert_result(fc, res, stmt, typ)
                 end
-                fc.ssavals[idx] = res
+                fc.vals[v] = res
             end
-            if typ === Union{} && !is_unreachable(fc.b)
-                unreachable!(fc.b)
-            end
-        end
-    end
-    is_unreachable(fc.b) && return
-    emit_terminator!(fc, block.terminator)
-end
-
-function emit_terminator!(fc::FnCtx, @nospecialize(term))
-    if term isa Core.ReturnNode
-        if isdefined(term, :val)
-            v = operand(fc, term.val)
-            v = convert_repr(fc, v, fc.info.rettype)
-            v.kind === Bottom && return
-            push_val!(fc, v)
-            return!(fc.b)
+            typ === Union{} && !is_unreachable(fc.b) && unreachable!(fc.b)
         else
-            unreachable!(fc.b)
+            unsupported("the operation ", k)
         end
-    elseif term isa IRStructurizer.YieldOp
-        dsts = fc.yields[end]
-        length(term.values) == length(dsts) ||
-            unsupported("a yield of ", length(term.values), " values to ", length(dsts), " results")
-        assign_all!(fc, dsts, term.values)
-    elseif term isa IRStructurizer.ContinueOp
-        lt = fc.loops[end]
-        assign_all!(fc, lt.carries, term.values)
-        br!(fc.b, br_depth(fc, lt.cont))
-    elseif term isa IRStructurizer.BreakOp
-        lt = fc.loops[end]
-        assign_all!(fc, lt.results, term.values)
-        br!(fc.b, br_depth(fc, lt.exit))
-    elseif term isa IRStructurizer.LeaveOp
-        # out of the innermost enclosing try body, with its results
-        t = fc.tries[end]
-        assign_all!(fc, t.results, term.values)
-        br!(fc.b, br_depth(fc, t.exit))
-    elseif term === nothing
-        # a block that does not end (its last statement never returns)
-    else
-        unsupported("the terminator ", typeof(term))
     end
 end
 
-# assign the values `vals` to the destinations `dsts` (as one parallel assignment: every
-# value is evaluated before any is assigned, a value may read a local that is assigned); an
-# undefined value leaves its destination as it is (it is not read), and a bottom
-# destination is an aliased result, not assigned
+function emit_check_bool!(fc::FnCtx, op::R.Op)
+    ir = fc.ir
+    v = operand(fc, R.operand(ir, op, :value))
+    fc.vals[R.result(ir, op)] = checked_value!(fc, :if, Bool, v)
+    return
+end
+
+function emit_terminator!(fc::FnCtx, t::R.Op, k::R.Kind)
+    ir = fc.ir
+    if k == k"core.return"
+        v = operand(fc, R.operand(ir, t, :value))
+        v = convert_repr(fc, v, fc.info.rettype)
+        v.kind === Bottom && return
+        push_val!(fc, v)
+        return!(fc.b)
+    elseif k == k"core.unreachable"
+        unreachable!(fc.b)
+    elseif k == k"core.yield"
+        # A yield assigns the results and falls through to the end of the label.
+        assign_all!(fc, fc.results[R.owner(ir, parent(ir, t))], R.operands(ir, t, :values))
+    elseif k == k"core.break"
+        # Branching out of a try_table also removes its handler.
+        e = only(R.edges(ir, t))
+        o = R.owner(ir, R.target(ir, e))
+        assign_all!(fc, fc.results[o], R.arguments(ir, e))
+        br!(fc.b, br_depth(fc, fc.exits[o]))
+        push!(fc.broken, o)
+    elseif k == k"core.continue"
+        e = only(R.edges(ir, t))
+        o = R.owner(ir, R.target(ir, e))
+        assign_all!(fc, fc.carries[o], R.arguments(ir, e))
+        br!(fc.b, br_depth(fc, fc.conts[o]))
+    else
+        unsupported("the terminator ", k)
+    end
+end
+
+# Push every source before writing any destination. A loop backedge can swap
+# two locals. Skip absent inputs, unused destinations and self-assignments.
 function assign_all!(fc::FnCtx, dsts::Vector{FlowVal}, vals)
     pairs = [(d, v) for (d, v) in zip(dsts, vals)
-             if !(d isa CGVal && d.kind === Bottom) && !(v isa IRStructurizer.Undef) && !same_locals(fc, d, v)]
+             if !(d isa CGVal && d.kind === Bottom) && !(v isa R.Absent) && !same_locals(fc, d, v)]
     srcs = FlowVal[flow_source!(fc, operand(fc, v), d) for (d, v) in pairs]
     for (s, (d, _)) in zip(srcs, pairs)
         if s isa SplitUnion
@@ -425,12 +441,41 @@ function assign_all!(fc::FnCtx, dsts::Vector{FlowVal}, vals)
     end
 end
 
-# the value `v` as the destination `d` holds it: in the representation of its type, or as
-# a split union of its members
+# A branch can narrow a value before it reaches a phi. For a split union
+# flowing to one of its members, select that member as for a PiNode.
 function flow_source!(fc::FnCtx, @nospecialize(v), d::FlowVal)
     d isa SplitUnion && return as_split!(fc, v, d.members)
+    v isa SplitUnion && (v = emit_pi!(fc, v, d.typ))
     v isa CGVal || unsupported("a split union as a value of type ", d.typ)
-    return convert_repr(fc, v, d.typ)
+    return narrowed_value!(fc, v, d.typ)
+end
+
+# The incoming type can be wider than the destination type. Only cast or
+# unbox a generic reference when it is non-null and passes the type test.
+# On other paths Julia leaves the destination undefined. Relabelling a
+# reference without a runtime conversion needs no guard.
+function narrowed_value!(fc::FnCtx, v::CGVal, @nospecialize(T))
+    S = v.typ
+    ts = fc.cgm.types
+    lt = layout(fc, T)
+    (S <: T || v.kind !== Boxed || layout(fc, S).wtype != ts.jlvalue || lt.kind === Ghost ||
+     (lt.kind === Boxed && lt.wtype == ts.jlvalue)) && return convert_repr(fc, v, T)
+    res = new_val!(fc, T)
+    push_val!(fc, v)
+    emit!(fc.b, :ref_is_null)
+    emit!(fc.b, :i32_eqz)
+    if!(fc.b)
+    t = emit_isa!(fc, v, narrowing_test_type(T))
+    if !isconstant(t)
+        push_val!(fc, t)
+        if!(fc.b)
+        assign!(fc, res, v)
+        end!(fc.b)
+    elseif constant_value(t)
+        assign!(fc, res, v)
+    end
+    end!(fc.b)
+    return res
 end
 
 # the members a split union may be: those of its type
@@ -447,16 +492,15 @@ function as_split!(fc::FnCtx, @nospecialize(v), ms::Vector{Any})
         v.members == ms || unsupported("a split union of ", v.members, " as one of ", ms)
         return v
     end
-    v isa CGVal || unsupported("the results of a control flow operation as a value")
+    v = v::CGVal
     v.kind === Bottom && return v
     m = findfirst(M -> M === v.typ, ms)
     m === nothing && unsupported("a value of type ", v.typ, " as a split union of ", ms)
     return SplitUnion(v.typ, ms, Inst(:i32_const, m), CGVal[k == m ? v : undef_val(fc, ms[k]) for k in eachindex(ms)])
 end
 
-# the members of the split union the value `key` is (an SSA value's id, `(:arg, id)` for a
-# block argument, `(:res, op, i)` for a result of a control flow operation), or nothing
-split_members(fc::FnCtx, @nospecialize(key)) = get(fc.uses.split, key, nothing)
+# the members of the split union the value `v` is, or nothing
+split_members(fc::FnCtx, v::R.Value) = get(fc.uses.split, v, nothing)
 
 # push the byte offset of the pointer `s` into the array of the origin `o` of a carry: that of
 # its own origin into the same array, else the low bits of its address (it points into the same object)
@@ -474,7 +518,7 @@ end
 # A statement; where it cannot be compiled, a trap, and the error is recorded: with
 # `trim = :safe` the compilation fails at the end with every such error (as juliac's
 # verifier reports them all), with `trim = :unsafe` the trap stays.
-function emit_stmt_or_trap!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ), idx::Int)
+function emit_stmt_or_trap!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ), v::R.Value)
     # (a statement that fails leaves no partial code: its instructions are dropped)
     mark = length(fc.b.func.body)
     stack = copy(fc.b.stack)
@@ -482,7 +526,7 @@ function emit_stmt_or_trap!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ), 
     inits = copy(fc.b.inits)
     depth = fc.depth
     try
-        ms = get(fc.uses.splitfields, idx, nothing)
+        ms = get(fc.uses.splitfields, v, nothing)
         ms === nothing || return emit_split_field!(fc, stmt, typ, ms)
         return emit_stmt!(fc, stmt, typ)
     catch err
@@ -502,341 +546,227 @@ end
 
 ## structured control flow
 
-result_types(@nospecialize(typ)) =
-    typ isa DataType && typ <: Tuple ? Any[typ.parameters...] : Any[]
+static_type(fc::FnCtx, v::R.Value) = R.type(fc.ir, v)
 
-function new_vals!(fc::FnCtx, types)
-    return CGVal[new_val!(fc, T) for T in types]
+# Mark unused results with Bottom so assignments allocate no locals.
+slot_vals!(fc::FnCtx, vs) = FlowVal[R.nuses(fc.ir, v) == 0 ? bottom() : slot_val!(fc, v) for v in vs]
+
+function slot_val!(fc::FnCtx, v::R.Value)
+    T = static_type(fc, v)
+    ms = split_members(fc, v)
+    return ms === nothing ? new_val!(fc, T) : new_split!(fc, T, ms)
 end
 
-function emit_cfop!(fc::FnCtx, op::IRStructurizer.IfOp, @nospecialize(typ))
-    rtypes = result_types(typ)
-    opidx = fc.opidx
-    # a result that both arms yield as the same value (or one of them as undefined) is
-    # that value: no locals, no copies (Wasm locals live in the whole function, and on the
-    # undefined arm the result is not read)
-    aliases = Any[if_alias(fc, op, opidx, i, rtypes[i]) for i in eachindex(rtypes)]
-    results = FlowVal[aliases[i] === nothing ? result_val!(fc, opidx, i, rtypes[i]) : bottom()
-                      for i in eachindex(rtypes)]
-    c = convert_repr(fc, operand(fc, op.condition), Bool)
-    if isconstant(c)
-        # a branch on a constant: only one arm
-        push!(fc.yields, results); push!(fc.yields_if, true)
-        emit_region!(fc, constant_value(c) ? op.then_region : op.else_region)
-        pop!(fc.yields); pop!(fc.yields_if)
-    else
-        push_val!(fc, c)
-        if!(fc.b)
-        open_label!(fc)
-        push!(fc.yields, results); push!(fc.yields_if, true)
-        emit_region!(fc, op.then_region)
-        else!(fc.b)
-        emit_region!(fc, op.else_region)
-        pop!(fc.yields); pop!(fc.yields_if)
-        end!(fc.b)
-        close_label!(fc)
+function bind_vals!(fc::FnCtx, vs, vals::Vector{FlowVal})
+    for (v, x) in zip(vs, vals)
+        fc.vals[v] = x
     end
-    for (i, a) in enumerate(aliases)
-        a === nothing && continue
-        # (defined in an arm that does not complete: no value, the result is not read)
-        v = a isa Core.SSAValue && !haskey(fc.ssavals, a.id) ? undef_val(fc, rtypes[i]) : operand(fc, a)
-        ms = split_members(fc, (:res, opidx, i))
-        results[i] = if ms !== nothing
-            # (a split union: the same locals, as the result's type)
-            v isa SplitUnion ? SplitUnion(rtypes[i], v.members, v.tag, v.vals) : new_split!(fc, rtypes[i], ms)
-        elseif v isa CGVal && v.kind !== Bottom
-            convert_repr(fc, v, rtypes[i])
-        else
-            undef_val(fc, rtypes[i])
-        end
-    end
-    return MultiVal(results)
 end
 
-# the value the result `i` of the if `opidx` is, when every arm that yields it yields that
-# one value or undefined, and the value has the representation of the result's type (of a
-# result that is a split union: is one too)
-function if_alias(fc::FnCtx, op::IRStructurizer.IfOp, opidx::Int, i::Int, @nospecialize(T))
-    # (a yielded value may be `nothing` itself: whether one was found is a flag)
-    found = false
-    v = nothing
-    for r in (op.then_region, op.else_region)
-        t = r.terminator
-        t isa IRStructurizer.YieldOp || continue
-        x = t.values[i]
-        x isa IRStructurizer.Undef && continue
-        if !found
-            v, found = x, true
-        elseif !(v === x)
-            return nothing
-        end
-    end
-    found || return nothing
-    if split_members(fc, (:res, opidx, i)) !== nothing
-        k = v isa Core.SSAValue ? v.id : v isa IRStructurizer.BlockArgument ? (:arg, v.id) : nothing
-        return k !== nothing && split_members(fc, k) !== nothing ? v : nothing
-    end
-    S = static_type(fc, v)
-    S === nothing && return nothing
-    return same_repr(fc, S, T) ? v : nothing
-end
-
-# the type of an operand, before it is emitted (or nothing if not known)
-function static_type(fc::FnCtx, @nospecialize(x))
-    if x isa Core.SSAValue
-        return get(fc.ssatypes, x.id, nothing)
-    elseif x isa IRStructurizer.BlockArgument
-        return CC.widenconst(x.type)
-    elseif x isa Core.Argument
-        return x.n <= length(fc.info.argtypes) ? fc.info.argtypes[x.n] : nothing
-    elseif x isa QuoteNode
-        return Core.Typeof(x.value)
-    elseif x isa GlobalRef || x isa Expr || x isa IRStructurizer.Undef
-        return nothing
-    end
-    return Core.Typeof(x)
-end
-
-# whether the value `v` (an operand) is in the locals of `d` already
+# whether the operand `v` is in the locals of `d` already
 function same_locals(fc::FnCtx, d::CGVal, @nospecialize(v))
-    v isa Core.SSAValue && haskey(fc.ssavals, v.id) || return false
-    x = fc.ssavals[v.id]
+    x = v isa R.Value ? fc.vals[v] : nothing
     return x isa CGVal && x.typ === d.typ && x.leaves == d.leaves
 end
 function same_locals(fc::FnCtx, d::SplitUnion, @nospecialize(v))
-    x = v isa Core.SSAValue ? get(fc.ssavals, v.id, nothing) :
-        v isa IRStructurizer.BlockArgument ? get(fc.blockargs, v.id, nothing) : nothing
+    x = v isa R.Value ? fc.vals[v] : nothing
     return x isa SplitUnion && x.tag === d.tag
 end
 
-# whether a value of type S is a value of type T without a conversion that emits code
-function same_repr(fc::FnCtx, @nospecialize(S), @nospecialize(T))
-    S === T && return true
-    S <: T || return false
-    ls, lt = layout(fc, S), layout(fc, T)
-    if ls.kind === Inline && lt.kind === Inline
-        return length(ls.leaves) == length(lt.leaves) &&
-               all(i -> ls.leaves[i].type == lt.leaves[i].type, eachindex(lt.leaves))
-    elseif ls.kind === Boxed && lt.kind === Boxed
-        # (a tuple of unknown length as an object is of its concrete type: see `convert_repr`)
-        return ls.wtype == lt.wtype || (lt.wtype == fc.cgm.types.jlvalue && !is_vararg_tuple(S))
+"""
+    emit_if!(fc, op)
+
+    if (results: locals assigned by the arms' yields)  then  else  end
+
+For a constant condition, emit only the selected arm. Wrap it in a block
+so a nested `break` can still target the end of the `if`.
+"""
+function emit_if!(fc::FnCtx, op::R.Op)
+    ir = fc.ir
+    rs = R.results(ir, op)
+    results = slot_vals!(fc, rs)
+    fc.results[op] = results
+    c = convert_repr(fc, operand(fc, R.operand(ir, op, :cond)), Bool)
+    if isconstant(c)
+        block!(fc.b); fc.exits[op] = open_label!(fc)
+        emit_region!(fc, R.region(ir, op, constant_value(c) ? :then : :else))
+        completes = !is_unreachable(fc.b)
+    else
+        push_val!(fc, c)
+        if!(fc.b); fc.exits[op] = open_label!(fc)
+        emit_region!(fc, R.region(ir, op, :then))
+        completes = !is_unreachable(fc.b)
+        else!(fc.b)
+        emit_region!(fc, R.region(ir, op, :else))
+        completes |= !is_unreachable(fc.b)
     end
-    return false
+    end_structured!(fc, op, completes)
+    bind_vals!(fc, rs, results)
+end
+
+# Only fallthrough or a branch to this label can reach the next operation.
+# Folding a constant @boundscheck guard can eliminate the last such path.
+function end_structured!(fc::FnCtx, op::R.Op, completes::Bool)
+    end!(fc.b); close_label!(fc)
+    completes || op in fc.broken || unreachable!(fc.b)
+    return
+end
+
+"Emit a labelled block that nested branches can exit directly."
+function emit_block!(fc::FnCtx, op::R.Op)
+    ir = fc.ir
+    rs = R.results(ir, op)
+    results = slot_vals!(fc, rs)
+    fc.results[op] = results
+    block!(fc.b); fc.exits[op] = open_label!(fc)
+    emit_region!(fc, R.region(ir, op, :body))
+    end_structured!(fc, op, !is_unreachable(fc.b))
+    bind_vals!(fc, rs, results)
 end
 
 """
-    Uses
+    emit_loop!(fc, op)
 
-What the code generator needs to know about the uses of SSA values: how many times each
-is used, which is used by the terminator of the block defining it (and at which position
-of its values), and the projections `getfield(op, i)` of the results of control flow
-operations.
-"""
-struct Uses
-    count::Dict{Int,Int}
-    interm::Dict{Int,Tuple{Any,Int}}
-    defblock::Dict{Int,Any}
-    projections::Dict{Tuple{Int,Int},Vector{Int}}
-    "The pointer loop carries that keep the origin of their initial value (`analyze_ptr_carries!`)."
-    ptrcarries::Set{Int}
-    "The fields at run-time indices that are split unions, with their members (`analyze_split_unions!`)."
-    splitfields::Dict{Int,Vector{Any}}
-    """
-    The values that are split unions, with their members: SSA values (by id), block arguments
-    (`(:arg, id)`) and results of control flow operations (`(:res, op, i)`).
-    """
-    split::Dict{Any,Vector{Any}}
-end
-Uses() = Uses(Dict{Int,Int}(), Dict{Int,Tuple{Any,Int}}(), Dict{Int,Any}(), Dict{Tuple{Int,Int},Vector{Int}}(),
-              Set{Int}(), Dict{Int,Vector{Any}}(), Dict{Any,Vector{Any}}())
+    block \$exit (loop \$cont  body  end) end
 
+Initialize the body arguments before entering the loop. Each `continue`
+updates them in parallel. Only a `break` to this loop reaches its results.
 """
-    analyze_uses!(fc, block)
-
-Find the block arguments that are read (`fc.usedargs`: a loop carry nothing reads is not
-kept) and the uses of SSA values (`fc.uses`).
-"""
-function analyze_uses!(fc::FnCtx, block)
-    u = fc.uses
-    function use!(@nospecialize(v))
-        v isa IRStructurizer.BlockArgument && push!(fc.usedargs, v.id)
-        v isa Core.SSAValue && (u.count[v.id] = get(u.count, v.id, 0) + 1)
-    end
-    for inst in IRStructurizer.instructions(block)
-        st = inst[:stmt]
-        u.defblock[inst.ssa_idx] = block
-        if st isa IRStructurizer.ControlFlowOp
-            foreach(use!, IRStructurizer.operands(st))
-            foreach(b -> analyze_uses!(fc, b), IRStructurizer.blocks(st))
-        else
-            foreach(use!, IRStructurizer.operands(block, st))
-            # a projection of a result of a control flow operation
-            if st isa Expr && st.head === :call && length(st.args) == 3 &&
-               st.args[2] isa Core.SSAValue && st.args[3] isa Int
-                push!(get!(Vector{Int}, u.projections, (st.args[2].id, st.args[3])), inst.ssa_idx)
-            end
-        end
-    end
-    t = block.terminator
-    t === nothing && return
-    for name in fieldnames(typeof(t))
-        isdefined(t, name) || continue
-        x = getfield(t, name)
-        # (a field of values, as a yield's; any other is one value, as a `return`ed constant
-        # vector)
-        if fieldtype(typeof(t), name) <: Vector
-            for (j, v) in enumerate(x)
-                use!(v)
-                v isa Core.SSAValue && (u.interm[v.id] = (block, j))
-            end
-        else
-            use!(x)
-        end
-    end
+function emit_loop!(fc::FnCtx, op::R.Op)
+    ir = fc.ir
+    body = R.region(ir, op, :body)
+    args = R.arguments(ir, body)
+    inits = R.operands(ir, op, :init)
+    carries = FlowVal[R.nuses(ir, a) == 0 ? bottom() : carry_val!(fc, a, init)
+                      for (a, init) in zip(args, inits)]
+    assign_all!(fc, carries, inits)
+    bind_vals!(fc, args, carries)
+    fc.carries[op] = carries
+    rs = R.results(ir, op)
+    results = slot_vals!(fc, rs)
+    fc.results[op] = results
+    block!(fc.b); fc.exits[op] = open_label!(fc)
+    loop!(fc.b); fc.conts[op] = open_label!(fc)
+    emit_region!(fc, body)
+    is_unreachable(fc.b) || unreachable!(fc.b)
+    end!(fc.b); close_label!(fc)
+    end_structured!(fc, op, false)
+    bind_vals!(fc, rs, results)
 end
 
-const IR_NODES = Union{Core.PiNode,Core.UpsilonNode,Core.PhiNode,Core.PhiCNode,Core.ReturnNode,
-                       Core.GotoIfNot,Core.EnterNode}
+# Track a byte offset alongside a pointer that keeps its initial array.
+function carry_val!(fc::FnCtx, a::R.Value, @nospecialize(init))
+    v = slot_val!(fc, a)
+    v isa SplitUnion && return v
+    a in fc.uses.ptrcarries || return v
+    init isa R.Absent && return v
+    x = operand(fc, init)
+    o = x isa CGVal ? array_origin(x) : nothing
+    o === nothing && return v
+    return CGVal(v.typ, v.kind, v.leaves, nothing,
+                 PtrOrigin(o.mem, o.array, new_local!(fc, I32), o.eltype, o.terminated))
+end
 
 """
-    analyze_split_unions!(fc, block)
+    analyze_split_unions!(fc, transfers)
 
-Find the values of a union of concrete types that are held unboxed, as `SplitUnion`s
-(`fc.uses.split`): the union split of an element of a tuple of mixed types (`t[k]`), also
-where it is carried by a loop or merged by an `if` (`for x in t`).
+Keep the members of a union in separate locals when all uses allow it.
+Candidates include tuple fields with runtime indices, loop arguments,
+structured results outside `try` and refinements to smaller unions.
 
-The values that may be are the fields at run-time indices of inline tuples of concrete
-element types (`fc.uses.splitfields`, see `emit_split_field!`), the block arguments of loops
-(their carries) and the results of `if`s and loops, the projections of those results, and
-the narrowings of any of these to a smaller union. Those that flow into one another (an
-initial or continued value into a carry, a yielded or broken value into a result) are held
-the same way, so they are decided together: a set of them is split when each is only tested
-with `isa` against a type known at compile time that every member is or is not a subtype
-of, narrowed, or flows into another of the set, and every other value that flows into one
-of them is of a member type. (A set that nothing tests or narrows is left as it is.)
+Values connected by transfers or union refinements must share a representation.
+Split a group only if its incoming values are known members and all uses are
+transfers within the group, decidable `isa` tests or refinements to members.
+An edge into a narrower phi can refine a value just like a `PiNode`.
 """
-function analyze_split_unions!(fc::FnCtx, block)
+function analyze_split_unions!(fc::FnCtx, transfers)
+    ir = fc.ir
     world = fc.cgm.world.world
-    resolve(@nospecialize(x)) = x isa QuoteNode ? Some{Any}(x.value) :
+    resolve(@nospecialize(x)) = x isa R.Literal ? resolve(x.value) :
+        x isa QuoteNode ? Some{Any}(x.value) :
         x isa GlobalRef ? const_global(world, x.mod, x.name) :
-        x isa Union{Core.SSAValue,Core.Argument,IRStructurizer.BlockArgument,Expr} ? nothing : Some{Any}(x)
-    iscall(st, f) = st isa Expr && st.head === :call && resolve(st.args[1]) == Some{Any}(f)
-    # the type of an operand: of a constant, its own
+        x isa Union{R.Value,R.Absent,R.Token,Expr} ? nothing : Some{Any}(x)
     function optype(@nospecialize(x))
         c = resolve(x)
-        return c === nothing ? static_type(fc, x) : Core.Typeof(something(c))
+        return c === nothing ? (x isa R.Value ? static_type(fc, x) : nothing) : Core.Typeof(something(c))
     end
-    key(@nospecialize(x)) = x isa Core.SSAValue ? x.id : x isa IRStructurizer.BlockArgument ? (:arg, x.id) : nothing
     splittable(@nospecialize(T)) = T isa Union && all(isconcretetype, Base.uniontypes(T))
-    # the values that may be split (by key, with their types), those with a use a split union
-    # does not serve, and the uses it serves: `isa`s (by type), narrowings to a concrete type,
-    # narrowings to a union and projections (`links`: the same value), flows (value, destination)
-    nodes = Dict{Any,Any}()
-    bad = Set{Any}()
-    isas = Dict{Any,Vector{Any}}()
-    narrowed = Dict{Any,Vector{Any}}()
-    links = Tuple{Any,Any}[]
-    flows = Tuple{Any,Any}[]
-    fields = Int[]
-    nresults = Dict{Int,Int}()
-    register!(k, @nospecialize(T)) = splittable(T) && (nodes[k] = T; true)
-    function escape!(@nospecialize(x))
-        k = key(x)
-        if k !== nothing
-            push!(bad, k)
-        elseif x isa Expr
-            foreach(escape!, x.args)
-        elseif x isa IR_NODES || (parentmodule(typeof(x)) === IRStructurizer && !(x isa IRStructurizer.Block))
-            for i in 1:nfields(x)
-                isdefined(x, i) || continue
-                # (a field of operands, as a phi's values; any other is one operand, and an
-                # operand that is a constant, of an array or tuple type too, is a value)
-                y = getfield(x, i)
-                fieldtype(typeof(x), i) <: Vector ? foreach(escape!, y) : escape!(y)
-            end
-        end
-    end
-    # the values `vals` into the destinations `ks`, as `assign_all!` assigns them
-    function flow!(vals, ks)
-        for (j, v) in enumerate(vals)
-            j <= length(ks) && haskey(nodes, ks[j]) ? push!(flows, (v, ks[j])) : escape!(v)
-        end
-    end
-    argkeys(args) = Any[(register!((:arg, a.id), CC.widenconst(a.type)); (:arg, a.id)) for a in args]
-    function reskeys(id)
-        rtypes = result_types(fc.ssatypes[id])
-        nresults[id] = length(rtypes)
-        return Any[(register!((:res, id, i), R); (:res, id, i)) for (i, R) in enumerate(rtypes)]
-    end
+    # Record candidates and their uses first. Connect them across backedges
+    # once all definitions are known.
+    nodes = Dict{R.Value,Any}()
+    bad = Set{R.Value}()
+    isas = Dict{R.Value,Vector{Any}}()
+    narrowed = Dict{R.Value,Vector{Any}}()
+    links = Tuple{R.Value,R.Value}[]
+    flows = Tuple{Any,R.Value}[]
+    fields = R.Value[]
+    register!(v, @nospecialize(T)) = splittable(T) && (nodes[v] = T; true)
+    escape!(@nospecialize(x)) = x isa R.Value && push!(bad, x)
     # a field at a run-time index of an inline tuple of concrete element types, each a member
-    function isfield(st, @nospecialize(T))
-        (iscall(st, Core.getfield) && length(st.args) in (3, 4) && resolve(st.args[3]) === nothing &&
-         splittable(T) && optype(st.args[3]) === Int) || return false
-        X = optype(st.args[2])
+    function isfield(op, @nospecialize(T))
+        R.kind(ir, op) == k"julia.call" && callee_is(ir, op, Core.getfield) || return false
+        args = R.operands(ir, op, :args)
+        length(args) in (2, 3) || return false
+        idx = args[2]
+        (resolve(idx) === nothing && splittable(T) && optype(idx) === Int) || return false
+        X = optype(args[1])
         ms = Base.uniontypes(T)
         return X isa DataType && X <: Tuple && !Base.isvatuple(X) && isconcretetype(X) &&
                layout(fc, X).kind === Inline && fieldcount(X) > 0 &&
                all(k -> any(M -> M === fieldtype(X, k), ms), 1:fieldcount(X))
     end
-    # the statements of the block `b` and its terminator, with the destinations the emitter
-    # assigns its values to: `yields` of a yield, `loop` (carries, results) of a `continue` and
-    # a `break`
-    function scan!(b, yields, loop)
-        for inst in IRStructurizer.instructions(b)
-            st, id = inst[:stmt], inst.ssa_idx
-            T = fc.ssatypes[id]
-            if st isa IRStructurizer.IfOp
-                escape!(st.condition)
-                rs = reskeys(id)
-                scan!(st.then_region, rs, loop)
-                scan!(st.else_region, rs, loop)
-            elseif st isa IRStructurizer.LoopOp
-                cs = argkeys(st.body.args)
-                flow!(st.init_values, cs)
-                scan!(st.body, yields, (cs, reskeys(id)))
-            elseif st isa IRStructurizer.ControlFlowOp
-                # (a `try`'s results, and the values of any other operation, are not split)
-                foreach(escape!, IRStructurizer.operands(st))
-                for r in IRStructurizer.blocks(st)
-                    scan!(r, nothing, st isa IRStructurizer.TryOp ? loop : nothing)
-                end
-            elseif iscall(st, Core.isa) && length(st.args) == 3 && key(st.args[2]) !== nothing &&
-                   (S = resolve(st.args[3])) !== nothing && something(S) isa Type
-                push!(get!(Vector{Any}, isas, key(st.args[2])), something(S))
-            elseif st isa Core.PiNode && key(st.val) !== nothing
-                k = key(st.val)
-                if isconcretetype(T)
-                    push!(get!(Vector{Any}, narrowed, k), T)
-                elseif haskey(nodes, k) && register!(id, T)
-                    push!(links, (id, k))
-                else
-                    push!(bad, k)
-                end
-            elseif st isa Expr && st.head === :call && length(st.args) == 3 && st.args[2] isa Core.SSAValue &&
-                   st.args[3] isa Int && haskey(nresults, st.args[2].id)
-                # a projection of a result of a control flow operation
-                r = (:res, st.args[2].id, st.args[3])
-                haskey(nodes, r) && (register!(id, T) ? push!(links, (id, r)) : push!(bad, r))
+    R.walk(ir) do op
+        k = R.kind(ir, op)
+        if R.isterminator(k)
+            # the values of transfers are flows (below); a returned value escapes
+            k == k"core.return" && escape!(R.operand(ir, op, :value))
+        elseif R.ownsregions(k)
+            k == k"core.if" && escape!(R.operand(ir, op, :cond))
+            if k == k"core.try"
+                foreach(escape!, R.operands(ir, op))
             else
-                escape!(st)
-                isfield(st, T) && (register!(id, T); push!(fields, id))
+                # the slots transfers bind: results and region arguments
+                foreach(v -> register!(v, static_type(fc, v)), R.results(ir, op))
+                for r in R.regions(ir, op)
+                    foreach(v -> register!(v, static_type(fc, v)), R.arguments(ir, r))
+                end
             end
-        end
-        t = b.terminator
-        if t isa IRStructurizer.YieldOp
-            flow!(t.values, yields === nothing ? () : yields)
-        elseif t isa IRStructurizer.ContinueOp
-            flow!(t.values, loop === nothing ? () : loop[1])
-        elseif t isa IRStructurizer.BreakOp
-            flow!(t.values, loop === nothing ? () : loop[2])
-        elseif t !== nothing
-            escape!(t)
+        elseif k == k"julia.call" && callee_is(ir, op, Core.isa) &&
+               (args = R.operands(ir, op, :args); length(args) == 2) &&
+               args[1] isa R.Value && (S = resolve(args[2])) !== nothing && something(S) isa Type
+            push!(get!(Vector{Any}, isas, args[1]), something(S))
+        elseif k == k"julia.pi" && (x = R.operand(ir, op, :value)) isa R.Value
+            v = R.result(ir, op)
+            T = static_type(fc, v)
+            if isconcretetype(T)
+                push!(get!(Vector{Any}, narrowed, x), T)
+            elseif haskey(nodes, x) && register!(v, T)
+                push!(links, (v, x))
+            else
+                push!(bad, x)
+            end
+        else
+            foreach(escape!, R.operands(ir, op))
+            rs = R.results(ir, op)
+            length(rs) == 1 && isfield(op, static_type(fc, only(rs))) &&
+                (register!(only(rs), static_type(fc, only(rs))); push!(fields, only(rs)))
         end
     end
-    scan!(block, nothing, nothing)
+    isempty(nodes) && return
+    for tr in transfers, (d, u) in R.bindings(ir, tr)
+        u === nothing && continue
+        x = R.operand(ir, u)
+        if haskey(nodes, d)
+            push!(flows, (x, d))
+        elseif x isa R.Value && isconcretetype(static_type(fc, d))
+            push!(get!(Vector{Any}, narrowed, x), static_type(fc, d))
+        else
+            escape!(x)
+        end
+    end
     isempty(isas) && isempty(narrowed) && return
     # the sets of values that flow into one another
-    parent = Dict{Any,Any}(k => k for k in keys(nodes))
+    parent = Dict{R.Value,R.Value}(k => k for k in keys(nodes))
     function root(k)
         while parent[k] != k
             k = parent[k]
@@ -846,22 +776,21 @@ function analyze_split_unions!(fc::FnCtx, block)
     for (a, b) in links
         parent[root(a)] = root(b)
     end
-    # (a value that is not one of them is of its type: a member, or its destination is not split)
-    leaves = Tuple{Any,Any}[]
+    # Inputs from outside the group must have a concrete member type.
+    leaves = Tuple{R.Value,Any}[]
     for (v, d) in flows
-        k = key(v)
-        if k !== nothing && haskey(nodes, k)
-            parent[root(k)] = root(d)
-        elseif !(v isa IRStructurizer.Undef)
+        if v isa R.Value && haskey(nodes, v)
+            parent[root(v)] = root(d)
+        elseif !(v isa R.Absent)
             L = optype(v)
             L !== nothing && isconcretetype(L) ? push!(leaves, (d, L)) : push!(bad, d)
         end
     end
-    sets = Dict{Any,Vector{Any}}()
+    sets = Dict{R.Value,Vector{R.Value}}()
     for k in keys(nodes)
-        push!(get!(Vector{Any}, sets, root(k)), k)
+        push!(get!(Vector{R.Value}, sets, root(k)), k)
     end
-    leaftypes = Dict{Any,Vector{Any}}()
+    leaftypes = Dict{R.Value,Vector{Any}}()
     for (d, L) in leaves
         push!(get!(Vector{Any}, leaftypes, root(d)), L)
     end
@@ -878,206 +807,72 @@ function analyze_split_unions!(fc::FnCtx, block)
             fc.uses.split[k] = ms
         end
     end
-    for id in fields
-        ms = get(fc.uses.split, id, nothing)
-        ms === nothing || (fc.uses.splitfields[id] = ms)
+    for v in fields
+        ms = get(fc.uses.split, v, nothing)
+        ms === nothing || (fc.uses.splitfields[v] = ms)
     end
 end
 
-"""
-    analyze_ptr_carries!(fc, block)
+callee_is(ir::R.IR, op::R.Op, @nospecialize(f)) = (c = R.callee(ir, op); c !== nothing && something(c) === f)
 
-Find the loop carries of pointer type that are always the same pointer, moved: every value
-flowing into the carry (initial, continued) is derived through `add_ptr`, `sub_ptr` and
-pointer-to-pointer `bitcast` from one pointer `r`, or from carries that are themselves
-derived only from `r`. Such a carry points into the object `r` points into, so it keeps the
-origin of its initial value, with the byte offset carried alongside (`fc.uses.ptrcarries`):
-accesses through it inside the loop compile to array accesses, as accesses through `r` do.
 """
-function analyze_ptr_carries!(fc::FnCtx, block)
-    stmts = Dict{Int,Any}()
-    incoming = Dict{Int,Vector{Any}}()
-    carrytypes = Dict{Int,Any}()
-    collect_ptr_flow!(stmts, incoming, carrytypes, block, IRStructurizer.BlockArgument[])
-    ptrcarry(id) = haskey(carrytypes, id) && is_ptr_type(CC.widenconst(carrytypes[id]))
-    # the roots of the pointer carries: the least fixed point of
-    # roots(c) = union of the bases of its incoming values, where the base of a value is the
-    # pointer it is derived from, expanded to the roots of a carry. An undefined initial value
-    # is no known pointer (`nothing`): such a carry holds what an earlier iteration left in it,
-    # which a pointer defined in the loop's body (its other root) no longer points into.
-    world = fc.cgm.world.world
-    bases = Dict{Int,Vector{Any}}(id => Any[ptr_base(fc, stmts, world, x) for x in xs]
-                                  for (id, xs) in incoming if ptrcarry(id))
-    roots = Dict{Int,Set{Any}}(id => Set{Any}() for id in keys(bases))
+    analyze_ptr_carries!(fc, transfers)
+
+Preserve a loop pointer's array origin if every input derives from the same
+pointer through offsets or pointer casts. Carry its byte offset alongside
+the pointer so loads and stores can use array accesses.
+"""
+function analyze_ptr_carries!(fc::FnCtx, transfers)
+    ir = fc.ir
+    incoming = Dict{R.Value,Vector{Any}}()
+    for tr in transfers, (a, u) in R.bindings(ir, tr)
+        u !== nothing && R.def(ir, a) isa R.ArgumentOf && is_ptr_type(static_type(fc, a)) || continue
+        push!(get!(Vector{Any}, incoming, a), R.operand(ir, u))
+    end
+    isempty(incoming) && return
+    # Propagate roots through mutually dependent carries until the sets stop
+    # growing. An absent input contributes an unknown root. Otherwise we may
+    # mistake a pointer from a previous iteration for one into the current array.
+    bases = Dict(a => Any[ptr_base(fc, x) for x in xs] for (a, xs) in incoming)
+    roots = Dict(a => Set{Any}() for a in keys(bases))
     changed = true
     while changed
         changed = false
-        for (id, bs) in bases, b in bs
-            add = b isa IRStructurizer.BlockArgument && haskey(roots, b.id) ? roots[b.id] : (b,)
+        for (a, bs) in bases, b in bs
+            add = b isa R.Value && haskey(roots, b) ? roots[b] : (b,)
             for r in add
-                r in roots[id] && continue
-                push!(roots[id], r); changed = true
+                r in roots[a] && continue
+                push!(roots[a], r); changed = true
             end
         end
     end
-    for (id, rs) in roots
-        length(rs) == 1 && only(rs) !== nothing && push!(fc.uses.ptrcarries, id)
+    for (a, rs) in roots
+        length(rs) == 1 && only(rs) !== nothing && push!(fc.uses.ptrcarries, a)
     end
-end
-
-function add_incoming!(incoming, carrytypes, args, vals)
-    for (a, v) in zip(args, vals)
-        push!(get!(Vector{Any}, incoming, a.id), v)
-        carrytypes[a.id] = a.type
-    end
-end
-
-# the values flowing into the carries of `LoopOp`s (the loops `structurize` makes): initial
-# values and the values of the `continue`s of the innermost enclosing loop; the carries of other
-# loops get no origin
-function collect_ptr_flow!(stmts, incoming, carrytypes, block, carries)
-    for inst in IRStructurizer.instructions(block)
-        st = inst[:stmt]
-        stmts[inst.ssa_idx] = st
-        if st isa IRStructurizer.LoopOp
-            add_incoming!(incoming, carrytypes, st.body.args, st.init_values)
-            collect_ptr_flow!(stmts, incoming, carrytypes, st.body, st.body.args)
-        elseif st isa IRStructurizer.ControlFlowOp
-            for b in IRStructurizer.blocks(st)
-                collect_ptr_flow!(stmts, incoming, carrytypes, b, carries)
-            end
-        end
-    end
-    t = block.terminator
-    t isa IRStructurizer.ContinueOp && add_incoming!(incoming, carrytypes, carries, t.values)
 end
 
 # the pointer `v` is derived from through `add_ptr`, `sub_ptr` and pointer-to-pointer
 # `bitcast`s (`v` itself if none); `nothing` for a value that is not a known pointer
-function ptr_base(fc::FnCtx, stmts, world, @nospecialize(v))
-    while v isa Core.SSAValue
-        st = get(stmts, v.id, nothing)
-        (st isa Expr && st.head === :call && length(st.args) == 3) || break
-        f = st.args[1]
-        if f isa GlobalRef
-            c = const_global(world, f.mod, f.name)
-            f = c === nothing ? nothing : something(c)
-        end
+function ptr_base(fc::FnCtx, @nospecialize(v))
+    ir = fc.ir
+    while v isa R.Value
+        op = R.defining_op(ir, v)
+        op !== nothing && R.kind(ir, op) == k"julia.call" || break
+        args = R.operands(ir, op, :args)
+        length(args) == 2 || break
+        f = R.callee(ir, op)
+        f === nothing && break
+        f = something(f)
         if f === Core.Intrinsics.add_ptr || f === Core.Intrinsics.sub_ptr
-            v = st.args[2]
-        elseif f === Core.Intrinsics.bitcast && is_ptr_type(CC.widenconst(ptr_value_type(fc, st.args[3])))
-            v = st.args[3]
+            v = args[1]
+        elseif f === Core.Intrinsics.bitcast && (y = args[2]) isa R.Value &&
+               is_ptr_type(static_type(fc, y))
+            v = y
         else
             break
         end
     end
-    return v isa Core.SSAValue || v isa IRStructurizer.BlockArgument ? v : nothing
-end
-
-ptr_value_type(fc::FnCtx, @nospecialize(v)) =
-    v isa Core.SSAValue ? get(fc.ssatypes, v.id, Any) :
-    v isa IRStructurizer.BlockArgument ? v.type : Any
-
-# the locals of the result `i` of the control flow operation `opidx`: those of the
-# enclosing `if`'s result it is forwarded to, or new ones
-function result_val!(fc::FnCtx, opidx::Int, i::Int, @nospecialize(T))
-    d = forwarded_result(fc, opidx, i, T)
-    d === nothing || return d
-    ms = split_members(fc, (:res, opidx, i))
-    return ms === nothing ? new_val!(fc, T) : new_split!(fc, T, ms)
-end
-
-"""
-    forwarded_result(fc, opidx, i, T) -> Union{Nothing,CGVal,SplitUnion}
-
-Where the result `i` of the control flow operation `opidx` only goes to the yield that ends
-its block, to the results of the enclosing `if`: that destination, which the operation
-can assign directly (destination passing: a chain of nested merges shares its locals
-instead of copying at each level). An `if`'s results cannot be read inside the `if`, so
-nothing reads them before the yield; a loop's carries could be, and are never forwarded
-to.
-"""
-function forwarded_result(fc::FnCtx, opidx::Int, i::Int, @nospecialize(T))
-    u = fc.uses
-    (isempty(fc.yields) || !fc.yields_if[end]) && return nothing
-    ps = get(u.projections, (opidx, i), nothing)
-    (ps !== nothing && length(ps) == 1) || return nothing
-    p = only(ps)
-    get(u.count, p, 0) == 1 || return nothing
-    t = get(u.interm, p, nothing)
-    t === nothing && return nothing
-    block, j = t
-    block === get(u.defblock, opidx, nothing) || return nothing
-    block.terminator isa IRStructurizer.YieldOp || return nothing
-    dsts = fc.yields[end]
-    j <= length(dsts) || return nothing
-    d = dsts[j]
-    # (a split union to a split union: they are of the same members, the result flows into it)
-    split = split_members(fc, (:res, opidx, i)) !== nothing
-    d isa SplitUnion && return split && d.typ === T ? d : nothing
-    (!split && d.kind !== Bottom && d.typ === T) || return nothing
-    return d
-end
-
-function collect_ssatypes!(d::Dict{Int,Any}, block)
-    for inst in IRStructurizer.instructions(block)
-        d[inst.ssa_idx] = CC.widenconst(inst[:type])
-        st = inst[:stmt]
-        if st isa IRStructurizer.ControlFlowOp
-            for b in IRStructurizer.blocks(st)
-                collect_ssatypes!(d, b)
-            end
-        end
-    end
-end
-
-# emit a region in its own scope of block arguments
-function emit_region!(fc::FnCtx, block)
-    emit_block!(fc, block)
-end
-
-function bind_block_args!(fc::FnCtx, args, vals::Vector{FlowVal})
-    for (a, v) in zip(args, vals)
-        fc.blockargs[a.id] = v
-    end
-end
-
-# the locals of the carries of a loop; a carry nothing reads has none (bottom: its
-# assignments are dropped)
-function carry_vals!(fc::FnCtx, args, inits=fill(nothing, length(args)))
-    return FlowVal[a.id in fc.usedargs ? carry_val!(fc, a, init) : bottom() for (a, init) in zip(args, inits)]
-end
-
-# the locals of a carry, and for a pointer carry that keeps its origin, the byte offset
-# into the array of the origin of its initial value `init`
-function carry_val!(fc::FnCtx, a, @nospecialize(init))
-    ms = split_members(fc, (:arg, a.id))
-    ms === nothing || return new_split!(fc, CC.widenconst(a.type), ms)
-    v = new_val!(fc, CC.widenconst(a.type))
-    a.id in fc.uses.ptrcarries || return v
-    (init === nothing || init isa IRStructurizer.Undef) && return v
-    x = operand(fc, init)
-    o = x isa CGVal ? array_origin(x) : nothing
-    o === nothing && return v
-    return CGVal(v.typ, v.kind, v.leaves, nothing,
-                 PtrOrigin(o.mem, o.array, new_local!(fc, I32), o.eltype, o.terminated))
-end
-
-function emit_cfop!(fc::FnCtx, op::IRStructurizer.LoopOp, @nospecialize(typ))
-    carries = carry_vals!(fc, op.body.args, op.init_values)
-    assign_all!(fc, carries, op.init_values)
-    bind_block_args!(fc, op.body.args, carries)
-    results = FlowVal[result_val!(fc, fc.opidx, i, R) for (i, R) in enumerate(result_types(typ))]
-    block!(fc.b); exit = open_label!(fc)
-    loop!(fc.b); cont = open_label!(fc)
-    push!(fc.loops, LoopTarget(exit, cont, carries, results))
-    emit_block!(fc, op.body)
-    pop!(fc.loops)
-    # falling off the end of the body does not happen (it continues or breaks)
-    is_unreachable(fc.b) || unreachable!(fc.b)
-    end!(fc.b); close_label!(fc)
-    end!(fc.b); close_label!(fc)
-    return MultiVal(results)
+    return v isa R.Value ? v : nothing
 end
 
 ## statements
@@ -1086,7 +881,7 @@ const NOOP_HEADS = (:code_coverage_effect, :meta, :inbounds, :loopinfo, :aliassc
                     :popaliasscope, :latestworld, :gc_preserve_end)
 
 """
-    emit_stmt!(fc, stmt, typ) -> Union{Nothing,CGVal,MultiVal}
+    emit_stmt!(fc, stmt, typ) -> Union{Nothing,FlowVal}
 
 Emit a (non control flow) statement of type `typ`, returning its value.
 """
@@ -1097,10 +892,6 @@ function emit_stmt!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ))
         return emit_pi!(fc, operand(fc, stmt.val), typ)
     elseif stmt === nothing
         return nothing
-    elseif stmt isa Core.GotoNode || stmt isa Core.GotoIfNot || stmt isa Core.PhiNode
-        unsupported("unstructured control flow (", typeof(stmt), ")")
-    elseif stmt isa Core.EnterNode || stmt isa Core.PhiCNode
-        unsupported("exception handling (", typeof(stmt), ")")
     else
         return operand(fc, stmt)
     end
@@ -1188,8 +979,6 @@ function emit_expr!(fc::FnCtx, ex::Expr, @nospecialize(typ))
         unsupported("isdefined of ", x)
     elseif head === :the_exception
         return emit_the_exception!(fc)
-    elseif head === :pop_exception
-        return emit_pop_exception!(fc, ex.args[1])
     else
         unsupported("the expression head ", head)
     end
@@ -1270,7 +1059,6 @@ values may be of type `T`): boxing an inline value for an abstract type, unboxin
 value for a concrete one.
 """
 function convert_repr(fc::FnCtx, v, @nospecialize(T))
-    v isa MultiVal && unsupported("a use of the results of a control flow operation as a value")
     v = v::CGVal
     v.typ === T && return v
     v.kind === Bottom && return v
