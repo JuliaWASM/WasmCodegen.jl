@@ -8,7 +8,7 @@ module RTTypes
 struct Box{T}; x::T; end
 mutable struct MBox{T}; x::T; end
 struct Empty end
-primitive type Odd24 24 end   # (a primitive type of 3 bytes: not supported)
+primitive type Odd24 24 end   # (a primitive type of 24 bits, padded to 4 bytes on Julia 1.14)
 
 # (a TypeError's context, of a declared type of several)
 ctx_is(e::TypeError, s::String) = (c = e.context; c isa String && c == s)

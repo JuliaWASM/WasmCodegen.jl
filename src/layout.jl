@@ -240,6 +240,8 @@ function primitive_leaves(@nospecialize T)
     T === Float64 && return [Leaf(F64)]
     T === Float32 && return [Leaf(F32)]
     sz = sizeof(T)
+    VERSION >= v"1.14-" && Core.bitsizeof(T) != 8sz &&
+        unsupported("the primitive type ", T, " of ", Core.bitsizeof(T), " bits")
     sz == 1 && return [Leaf(I32, I8)]
     sz == 2 && return [Leaf(I32, I16)]
     sz == 4 && return [Leaf(I32)]
