@@ -206,6 +206,12 @@ CC.isoverlayed(::WasmMethodTable) = false
 "The longest tuple whose splat into a call the optimizer makes a call of the elements (Julia's default: 32)."
 const MAX_TUPLE_SPLAT = 1024
 
+const WasmInferenceCache = @static if VERSION >= v"1.14-"
+    CC.InferenceCache
+else
+    Vector{CC.InferenceResult}
+end
+
 """
     WasmInterpreter(; world, extensions=())
 
@@ -215,7 +221,7 @@ methods of `Runtime.WASM_METHODS` and of the tables of the host's extensions `ex
 struct WasmInterpreter <: CC.AbstractInterpreter
     world::UInt
     method_table::CC.CachedMethodTable{WasmMethodTable}
-    inf_cache::Vector{CC.InferenceResult}
+    inf_cache::WasmInferenceCache
     inf_params::CC.InferenceParams
     opt_params::CC.OptimizationParams
     "The uncompressed source of the CodeInstances inferred, for `CC.compile!`."
@@ -234,7 +240,7 @@ function WasmInterpreter(; world::UInt=Base.get_world_counter(), extensions=())
     # (natively a dynamic call): SymbolicUtils' `array_literal` of more than 31 elements is
     # `Base.vect(args...)` (MTK's generated functions of models with many array parameters)
     opt_params = CC.OptimizationParams(; compilesig_invokes=false, max_tuple_splat=MAX_TUPLE_SPLAT)
-    return WasmInterpreter(world, mt, CC.InferenceResult[], inf_params, opt_params,
+    return WasmInterpreter(world, mt, WasmInferenceCache(), inf_params, opt_params,
                            CodegenSources(WasmCacheOwner(extensions, world)))
 end
 

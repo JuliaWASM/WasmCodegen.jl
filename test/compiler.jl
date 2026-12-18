@@ -19,3 +19,10 @@ Base.Experimental.@overlay PublicDriverOverlay public_ambiguous(x::Any, y::Int) 
                    Tuple{typeof(public_ambiguous), Any, Int}])
     end
 end
+
+@testset "interpreter-local inference cache" begin
+    CC = WasmCodegen.CC
+    cache = CC.get_inference_cache(WasmCodegen.WasmInterpreter())
+    @test cache isa typeof(CC.get_inference_cache(CC.NativeInterpreter()))
+    @test cache !== CC.get_inference_cache(WasmCodegen.WasmInterpreter())
+end
