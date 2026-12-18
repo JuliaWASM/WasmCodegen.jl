@@ -141,7 +141,8 @@ function caught(f, i::Int)
                            e.func === :Type && ctx_is(e, "parameter") && e.expected === Type ? -20 :
                            e.func === :Tuple && ctx_is(e, "parameter") && e.expected === Type ? -30 : -40) +
                           (e.got === String ? -1 : e.got === 3 ? -2 : (g = e.got; g isa String && g == "a") ? -3 : 0) :
-        e isa ErrorException ? (msg_is(e, "too many parameters for type Array") ? -50 :
+        e isa ErrorException ? (msg_is(e, VERSION >= v"1.14-" ? "too many parameters for type `Array`: expected 1, got 2" :
+                                          "too many parameters for type Array") ? -50 :
                                 msg_is(e, "Tuple field type cannot be Union{}") ? -60 :
                                 msg_has(e, "closed-world limit") ? -70 : -80) : -90
     end

@@ -716,7 +716,11 @@ function apply_type_check_body(@nospecialize(W), ps)
             push!(body.args, :(within_typevar($p, $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
                                throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), $p))))
         end
-        push!(body.args, :(error($(string("too many parameters for type ", U isa DataType ? String(U.name.name) : "")))))
+        name = U isa DataType ? String(U.name.name) : ""
+        msg = VERSION >= v"1.14-" ?
+            "too many parameters for type `$name`: expected $(length(vars)), got $(length(ps))" :
+            "too many parameters for type $name"
+        push!(body.args, :(error($msg)))
         return body
     end
     for (i, f, v) in apply_type_bounds(W, length(ps))
