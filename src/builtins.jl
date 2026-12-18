@@ -10,6 +10,9 @@ A new object of type `T` with the fields `args` (fewer than the fields of `T` le
 the rest undefined).
 """
 function emit_new!(fc::FnCtx, @nospecialize(T), args::Vector{CGVal})
+    if Runtime.new_has_hidden_fields(T)
+        return throw_error!(fc, Runtime.throw_error_message, const_value(fc, Runtime.new_hidden_fields_message(T)))
+    end
     l = layout(fc, T)
     l.kind === Ghost && return ghost(T, something(ghost_value(T)))
     if l.kind === Inline
