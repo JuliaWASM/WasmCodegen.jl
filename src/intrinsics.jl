@@ -615,8 +615,12 @@ pending (`jl_gc_have_pending_finalizers`), one thread (`jl_n_threads`, ...).
 """
 function emit_cglobal!(fc::FnCtx, name::CGVal, @nospecialize(P))
     s = isconstant(name) ? foreigncall_name(constant_value(name)) : nothing
+    return emit_cglobal!(fc, s, P, name.typ)
+end
+
+function emit_cglobal!(fc::FnCtx, s::Union{Symbol,Nothing}, @nospecialize(P), @nospecialize(name=nothing))
     s isa Symbol && haskey(C_GLOBALS, s) ||
-        unsupported("the global variable ", something(s, name.typ), " of the C runtime", foreigncall_hint(s))
+        unsupported("the global variable ", s === nothing ? name : s, " of the C runtime", foreigncall_hint(s))
     return object_ptr!(fc, const_value(fc, C_GLOBALS[s]), P)
 end
 
