@@ -341,11 +341,9 @@ function CC.abstract_eval_globalref(interp::WasmInterpreter, g::GlobalRef, saw_l
     return CC.RTEffects(CC.Const(direct), ret.exct, ret.effects, ret.refinements)
 end
 
-function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
-                                arginfo::CC.ArgInfo, si::CC.StmtInfo, sv::CC.InferenceState,
-                                max_methods::Int=CC.get_max_methods(interp, f, sv))
+function fold_known_call(interp::WasmInterpreter, @nospecialize(f), arginfo::CC.ArgInfo)
     folded = fold_target_intrinsic(f, arginfo.argtypes)
-    folded === nothing || return CC.Future{CC.CallMeta}(folded)
+    folded === nothing || return folded
     direct = direct_invokelatest(interp)
     # (the binding `Base.invokelatest` read by `getproperty`/`getglobal` of the module, as Julia
     # 1.13 lowers `Base.invokelatest`: as `abstract_eval_globalref`'s read)
@@ -353,10 +351,30 @@ function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
         m, s = arginfo.argtypes[2], arginfo.argtypes[3]
         if m isa CC.Const && m.val isa Module && s isa CC.Const && s.val isa Symbol &&
                 invokelatest_binding(m.val, s.val, CC.get_inference_world(interp))
-            return CC.Future{CC.CallMeta}(CC.CallMeta(CC.Const(direct), Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo()))
+            return CC.CallMeta(CC.Const(direct), Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo())
         end
     end
-    return @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
-                                          arginfo::CC.ArgInfo, si::CC.StmtInfo,
-                                          sv::CC.InferenceState, max_methods::Int)
+    return nothing
+end
+
+@static if VERSION >= v"1.14-"
+    function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
+                                    arginfo::CC.ArgInfo, si::CC.StmtInfo, vtypes::Union{CC.VarTable,Nothing},
+                                    sv::CC.AbsIntState, max_methods::Int=CC.get_max_methods(interp, f, sv))
+        folded = fold_known_call(interp, f, arginfo)
+        folded === nothing || return CC.Future{CC.CallMeta}(folded)
+        return @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
+                                              arginfo::CC.ArgInfo, si::CC.StmtInfo, vtypes::Union{CC.VarTable,Nothing},
+                                              sv::CC.AbsIntState, max_methods::Int)
+    end
+else
+    function CC.abstract_call_known(interp::WasmInterpreter, @nospecialize(f),
+                                    arginfo::CC.ArgInfo, si::CC.StmtInfo, sv::CC.InferenceState,
+                                    max_methods::Int=CC.get_max_methods(interp, f, sv))
+        folded = fold_known_call(interp, f, arginfo)
+        folded === nothing || return CC.Future{CC.CallMeta}(folded)
+        return @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
+                                              arginfo::CC.ArgInfo, si::CC.StmtInfo,
+                                              sv::CC.InferenceState, max_methods::Int)
+    end
 end
