@@ -67,6 +67,16 @@ const NO_EXCEPTION = Ref{Any}(nothing)
 "No current exception (as on a new task's stack)."
 @noinline clear_exception!() = (NO_EXCEPTION[] = nothing; nothing)
 
+# The scheduler owns the result field. Julia 1.14 reserves property assignment
+# for public Task fields and writes the result directly in its own scheduler.
+@inline function set_task_result!(t::Task, @nospecialize(value))
+    @static if VERSION >= v"1.14-"
+        return setfield!(t, :result, value)
+    else
+        return (t.result = value)
+    end
+end
+
 """
     run_body(t, F)
 
@@ -75,9 +85,9 @@ its result, or the exception it throws, becomes the task's result.
 """
 function run_body(t::Task, ::Type{F}) where {F}
     try
-        t.result = (t.code::F)()
+        set_task_result!(t, (t.code::F)())
     catch e
-        t.result = e
+        set_task_result!(t, e)
         t._isexception = true
     end
     return nothing
@@ -184,7 +194,7 @@ function new_task(f::F) where {F}
     t.queue = nothing
     t.storage = nothing
     t.donenotify = Base.ThreadSynchronizer()
-    t.result = nothing
+    set_task_result!(t, nothing)
     setfield!(t, :scope, getfield(ct, :scope))
     t.code = f
     @atomic t._state = task_state_runnable
@@ -293,7 +303,7 @@ function task_entry(id::Int32)::Int32
     unpin_previous!()
     if t._isexception
         # thrown into before it ran (`throwto`, `schedule(t, e; error=true)`)
-        t.result = t.result
+        set_task_result!(t, t.result)
     else
         call_body(t.code, t)
     end
@@ -839,12 +849,12 @@ function try_yieldto_wasm(undo::F) where {F}
     ct = current_task()
     if ct._isexception
         exc = ct.result
-        ct.result = nothing
+        set_task_result!(ct, nothing)
         ct._isexception = false
         throw(exc)
     end
     result = ct.result
-    ct.result = nothing
+    set_task_result!(ct, nothing)
     return result
 end
 
