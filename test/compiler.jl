@@ -26,3 +26,9 @@ end
     @test cache isa typeof(CC.get_inference_cache(CC.NativeInterpreter()))
     @test cache !== CC.get_inference_cache(WasmCodegen.WasmInterpreter())
 end
+
+const SCALE = Ref(2.0)
+scaled(x::Float64) = getfield(SCALE, :x) * x
+@testset "constant binding operands" begin
+    @wtest scaled(21.0)
+end

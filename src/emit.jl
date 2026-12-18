@@ -1146,7 +1146,7 @@ function emit_expr!(fc::FnCtx, ex::Expr, @nospecialize(typ))
         f = operand(fc, ex.args[2])
         (isconstant(f) && haskey(ATOMIC_BUILTINS, constant_value(f))) ||
             unsupported("an atomic modification by a builtin not known at compile time")
-        args = Any[operand(fc, a) for a in ex.args[3:end]]
+        args = Any[builtin_operand(fc, a) for a in ex.args[3:end]]
         return emit_builtin!(fc, constant_value(f), args, typ)
     elseif head === :new
         T = operand(fc, ex.args[1])
