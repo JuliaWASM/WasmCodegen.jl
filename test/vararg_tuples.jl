@@ -98,6 +98,17 @@ ghost_colons(n::Int) = (t = ntuple(Returns(:), n); (length(t), isempty(t) || t[1
 # (selectdim's indices: `ntuple(Returns(:), d - 1)` for its BoundsError)
 vec_selectdim(n::Int, d::Int) = (y = collect(1.0:n); selectdim(y, d, 1) .*= 2; sum(y))
 
+function selectdim_error(d::Int)
+    try
+        selectdim([1], d, 2)
+        return false
+    catch e
+        e isa BoundsError || return false
+        indices = e.i::Tuple
+        return length(indices) == d && indices[1] === Colon() && indices[end] === 2
+    end
+end
+
 @testset "tuples of unknown length" begin
     @testset "of singletons" begin
         for n in (0, 1, 3, 10, 11)
@@ -109,6 +120,10 @@ vec_selectdim(n::Int, d::Int) = (y = collect(1.0:n); selectdim(y, d, 1) .*= 2; s
             @wtest ghost_elems(n)
         end
         @wtest vec_selectdim(5, 1)
+        @static if VERSION >= v"1.14-"
+            @test selectdim_error(13)
+            @wtest selectdim_error(13)
+        end
     end
     for f in (vn_parts, vn_iter, vn_maxmethods1)
         @testset "$(nameof(f))" begin

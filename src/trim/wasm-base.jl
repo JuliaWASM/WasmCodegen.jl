@@ -100,6 +100,18 @@ let Runtime = WasmCodegen.Runtime
             end
             return ntuple(cvt1, Val(N))::NTuple{N,Any}
         end
+        @static if VERSION >= v"1.14-"
+            # Splat a single vector with a known storage type, even for mixed indices.
+            @noinline function _selectdim(A, d, i, idxs)
+                d >= 1 || throw(ArgumentError("dimension must be ≥ 1, got $d"))
+                if d > ndims(A) && !(i == 1)
+                    indices = fill!(Vector{Any}(undef, d), Colon())
+                    indices[end] = i
+                    throw(BoundsError(A, (indices...,)))
+                end
+                return view(A, idxs...)
+            end
+        end
         # (`typesplit` reflects on and makes types: a table of the module's types instead)
         nonnothing_nonmissing_typeinfo(io::IO) =
             $(Runtime.map_type)($(Runtime.nonnothing_nonmissing), get(io, :typeinfo, Any))
