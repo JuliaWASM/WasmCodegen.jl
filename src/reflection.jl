@@ -1069,13 +1069,13 @@ parameters: a `UnionAll` made at run time).
 function apply_type_shape(@nospecialize(W), n::Int)
     W === Tuple && return n
     U = Base.unwrap_unionall(W)
+    is_type_kind(U) &&
+        unsupported("apply_type of `Type` of a parameter not known at compile time")
     (W isa UnionAll && U isa DataType) ||
         unsupported("apply_type of types not known at compile time (", W, " of ", n, " parameters)")
     U.name === Tuple.name &&
         unsupported("apply_type of the tuple type alias ", W, " of parameters not known at compile time ",
                     "(its application may normalize parameters away: `NTuple{0,T}` is `Tuple{}` for every `T`)")
-    U.name === Type.body.name &&
-        unsupported("apply_type of `Type` of a parameter not known at compile time")
     vars = TypeVar[]
     V = W
     while V isa UnionAll
@@ -1133,8 +1133,8 @@ function emit_apply_type!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
     end
     # (the types inference says it gives are the module's, as types code names are)
     for S in (typ isa Union ? Base.uniontypes(typ) : Any[typ])
-        S isa DataType && S.name === Type.body.name || continue
-        X = S.parameters[1]
+        is_type_kind(S) || continue
+        X = type_kind_parameter(S)
         X isa DataType && !Base.has_free_typevars(X) && object_global!(cgm.image, X)
     end
     for a in args[2:end]
@@ -1269,8 +1269,7 @@ function emit_new_rt!(fc::FnCtx, T::CGVal, args::Vector{CGVal}, @nospecialize(ty
     Tinf = CC.widenconst(T.typ)
     members = Tinf isa Union ? Base.uniontypes(Tinf) : Any[Tinf]
     # (`Type{<:X}`, `Type{X}`; of `Type`, every type, not supported, as of `DataType`)
-    is_type_bound(S) = (U = Base.unwrap_unionall(S); U isa DataType && U.name === Type.body.name &&
-                        !(Type <: S))
+    is_type_bound(S) = is_type_kind(Base.unwrap_unionall(S)) && !(Type <: S)
     all(is_type_bound, members) ||
         unsupported("`new` of a type that is not known at compile time (of type ", Tinf, ")")
     n = length(args)

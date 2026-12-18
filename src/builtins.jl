@@ -767,7 +767,7 @@ subtyping.
 """
 function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
-    if isempty(Ts) || !all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts)
+    if isempty(Ts) || !all(S -> is_type_kind(S) && !(type_kind_parameter(S) isa TypeVar), Ts)
         t.typ <: Type && typeintersect(x.typ, Type) === Union{} ||
             unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
         return emit_subtype!(fc, emit_typeof!(fc, x, DataType), t)
@@ -775,7 +775,7 @@ function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     r = new_local!(fc, I32)
     emit!(fc.b, :i32_const, 0); emit!(fc.b, :local_set, r)
     for S in Ts
-        C = S.parameters[1]
+        C = type_kind_parameter(S)
         push_val!(fc, emit_egal!(fc, t, const_value(fc, C)))
         if!(fc.b)
         push_val!(fc, emit_isa!(fc, x, C)); emit!(fc.b, :local_set, r)
@@ -1388,7 +1388,7 @@ elem_may_be(@nospecialize(E), @nospecialize(P)) =
 # `Type{X}`. A variable of such a lower bound at more than one element is of one concrete type
 # (the diagonal rule); of another (`Real<:T`), it is not
 leaf_bound(@nospecialize(L)) =
-    L === Union{} || (L isa DataType && (isabstracttype(L) ? L.name === Type.body.name : isconcretetype(L)))
+    L === Union{} || is_type_kind(L) || (L isa DataType && isconcretetype(L))
 
 # whether a value of `T` may be a tuple whose concrete type the module does not have (an object
 # of `Tuple`, see `tuple_canon_func!`), which is tested by its elements: of a type that may

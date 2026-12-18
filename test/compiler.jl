@@ -32,3 +32,14 @@ scaled(x::Float64) = getfield(SCALE, :x) * x
 @testset "constant binding operands" begin
     @wtest scaled(21.0)
 end
+
+@testset "type objects as constants" begin
+    W = WasmCodegen
+    @test W.unique_type_parameter(Core.Typeof(Vector{Int})) === Some(Vector{Int})
+    @test W.unique_type_parameter(Type{Union{}}) === Some(Union{})
+    @static if VERSION >= v"1.14-"
+        @test W.unique_type_parameter(Type{Vector{Int}}) === nothing
+        @test W.unique_type_parameter(Core.TypeEgal{Vector}) === Some(Vector)
+        @test W.va_tuple_type((Core.TypeEgal{Vector},)) === Tuple{UnionAll}
+    end
+end
