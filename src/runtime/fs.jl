@@ -1964,7 +1964,12 @@ check_cstring(path::String) = (GC.@preserve path Base.unsafe_convert(Cstring, pa
 
 "The entries of `dir`: (name, libuv's dirent type), unsorted."
 @noinline function dir_entries(dir::String)
-    es = original(Base.Filesystem._readdirx, dir; sort=false)::Vector{Base.Filesystem.DirEntry}
+    es = @static if VERSION >= v"1.14-"
+        original(Base.Filesystem.readdir, dir, Base.Filesystem.DirEntry; sort=false)
+    else
+        original(Base.Filesystem._readdirx, dir; sort=false)
+    end
+    es = es::Vector{Base.Filesystem.DirEntry}
     return Tuple{String,Cint}[(e.name, e.rawtype) for e in es]
 end
 function dir_entries_wasm(dir::String)
@@ -2215,7 +2220,11 @@ end
 
 # the directory `path`: (path, dirs, files, next), or nothing
 function walk_visit(w::Walkdir, path::String)
-    entries = walk_try(w, Base.Filesystem._readdirx, path)
+    entries = @static if VERSION >= v"1.14-"
+        walk_try(w, p -> Base.Filesystem.readdir(p, Base.Filesystem.DirEntry), path)
+    else
+        walk_try(w, Base.Filesystem._readdirx, path)
+    end
     entries === nothing && return nothing
     dirs = Vector{String}()
     files = Vector{String}()
