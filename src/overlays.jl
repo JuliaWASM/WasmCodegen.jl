@@ -113,14 +113,7 @@ function emit_intrinsic_call!(fc::FnCtx, mi::Core.MethodInstance, ex::Expr, @nos
         r = operand(fc, ex.args[3])
         E = ref_eltype(r.typ)
         ml = memory_layout(fc.cgm.types, E)
-        ml.storage isa RefType && (ml.boxed || all(l -> l.type isa RefType, ml.elem.leaves)) ||
-            unsupported("unsetting an element of ", E)
-        for k in 0:(ml.boxed ? 0 : ml.stride - 1)
-            push_element_address!(fc, r, ml, k)
-            emit!(fc.b, :ref_null, (ml.storage::RefType).heap)
-            emit!(fc.b, :array_set, ml.array)
-        end
-        return ghost(Nothing, nothing)
+        return clear_element!(fc, r, ml)
     elseif m.module === Runtime && m.name === :ptr_owner
         # the pointer's owner leaf, or `nothing` when it has none (null)
         p = operand(fc, ex.args[3])

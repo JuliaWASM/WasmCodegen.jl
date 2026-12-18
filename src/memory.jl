@@ -249,6 +249,37 @@ function emit_memoryrefset!(fc::FnCtx, r::CGVal, v::CGVal, bc)
     return v
 end
 
+function clear_element!(fc::FnCtx, r::CGVal, ml::MemoryLayout)
+    ml.storage isa RefType || unsupported("unsetting an element of ", ref_eltype(r.typ))
+    for k in 0:ml.stride-1
+        push_element_address!(fc, r, ml, k)
+        emit!(fc.b, :ref_null, ml.storage.heap)
+        emit!(fc.b, :array_set, ml.array)
+    end
+    return ghost(Nothing, nothing)
+end
+
+function emit_memoryrefunset!(fc::FnCtx, r::CGVal, order::CGVal, bc::CGVal)
+    E = ref_eltype(r.typ)
+    order = checked_value!(fc, :memoryrefunset!, Symbol, order)
+    order.kind === Bottom && return order
+    bc = checked_value!(fc, :memoryrefunset!, Bool, bc)
+    bc.kind === Bottom && return bc
+    atomic = store_order!(fc, order)
+    atomic.kind === Bottom && return atomic
+    memory_atomic = r.typ.parameters[1] === :atomic
+    msg = memory_atomic ? "memoryrefunset!: atomic memory cannot be written non-atomically" :
+                          "memoryrefunset!: non-atomic memory cannot be written atomically"
+    store_order_error!(fc, memory_atomic, atomic, msg) && return bottom()
+    ml = memory_layout(fc.cgm.types, E)
+    # An empty memory throws even on an unchecked call.
+    check_ref_bounds!(fc, r, ml, nothing)
+    memory_atomic && E isa Union && zero_defined(E) &&
+        unsupported("unsetting an atomic union element without an assigned flag")
+    zero_defined(E) && return ghost(Nothing, nothing)
+    return clear_element!(fc, r, ml)
+end
+
 # a leaf of type `t` on the stack, to its widened (i64) storage and back
 function widen_leaf!(fc::FnCtx, t::ValType)
     if t === I32
