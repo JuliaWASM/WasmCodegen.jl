@@ -130,7 +130,11 @@ let Runtime = WasmCodegen.Runtime
             end
         end
         function _show_type(io::IO, @nospecialize(T::Type))
-            if T isa DataType
+            if VERSION >= v"1.14-" && isType(T)
+                print(io, isTypeEgal(T) ? "Core.TypeEgal{" : "Type{")
+                _show_type_param(io, type_parameter(T))
+                print(io, "}")
+            elseif T isa DataType
                 print(io, T.name.name)
                 if T !== T.name.wrapper && length(T.parameters) > 0
                     print(io, "{")

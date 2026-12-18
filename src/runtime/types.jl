@@ -99,7 +99,11 @@ function show_simple_type_param(io::Base.IO, @nospecialize(p))
     end
 end
 function show_simple_type(io::Base.IO, @nospecialize(T))
-    if T isa DataType
+    if VERSION >= v"1.14-" && Base.isType(T)
+        print(io, Base.isTypeEgal(T) ? "Core.TypeEgal{" : "Type{")
+        show_simple_type_param(io, Base.type_parameter(T))
+        print(io, "}")
+    elseif T isa DataType
         print(io, T.name.name)
         if T !== T.name.wrapper && length(T.parameters) > 0
             print(io, "{")
