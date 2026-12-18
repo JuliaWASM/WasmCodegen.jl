@@ -1030,8 +1030,7 @@ end
 """
 `uv_fs_futime(loop, req, fd, atime, mtime, cb)`: times in seconds since the epoch. WASI's are
 unsigned nanoseconds: a time before 1970 (or after 2554) cannot be set, and is EINVAL, as
-libuv's invalid arguments are (natively it is set); NaN and infinite times are EINVAL, as
-natively.
+libuv's invalid arguments are (natively it is set). NaN and infinite times are EINVAL.
 """
 function uv_fs_futime(loop::Ptr{Cvoid}, req::Ptr{Cvoid}, fd::RawFD, atime::Float64, mtime::Float64, cb::Ptr{Cvoid})
     settable(t) = 0.0 <= t < 0x1p64 / 1e9
