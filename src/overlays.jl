@@ -238,8 +238,8 @@ function emit_task_primitive!(fc::FnCtx, name::Symbol, mi::Core.MethodInstance, 
         return ghost(Nothing, nothing)
     elseif name === :add_runner!
         # (compiled for every type of body a `Task` is made of: `call_body` calls it by type)
-        F = mi.specTypes.parameters[2].parameters[1]
-        info = runtime_function!(cgm, Runtime.Tasks.run_body, (Task, Type{F}))
+        F = type_kind_parameter(mi.specTypes.parameters[2])
+        info = runtime_function!(cgm, Runtime.Tasks.run_body, (Task, exact_type(F)))
         runners = get!(() -> IdDict{Any,Func}(), cgm.helpers, :task_runners)::IdDict{Any,Func}
         runners[F] = info.func
         typeid!(cgm.types, F)

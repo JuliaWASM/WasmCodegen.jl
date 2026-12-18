@@ -43,3 +43,15 @@ end
         @test W.va_tuple_type((Core.TypeEgal{Vector},)) === Tuple{UnionAll}
     end
 end
+
+@testset "static parameters of tuple helpers" begin
+    W = WasmCodegen
+    C = Tuple{Int,Int}
+    mi = W.entry_instance(W.Runtime.tuple_as, (Tuple, W.exact_type(C)))
+    @test only(mi.sparam_vals) === C
+    @static if VERSION >= v"1.14-"
+        @test W.CC.has_valid_abi_sparams(mi)
+    end
+    world = W.collect_world([mi]; world=Base.get_world_counter(), verify=:off)
+    @test haskey(world.sources, mi)
+end
