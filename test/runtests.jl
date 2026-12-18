@@ -15,7 +15,7 @@ pop!(LOAD_PATH)
 
 # the files run in a session of juliac's trim patches
 const SESSION_TESTS = [
-    "basics", "cfunctions", "data", "random", "dicts", "object_graphs", "globals", "exceptions",
+    "basics", "compiler", "cfunctions", "data", "random", "dicts", "object_graphs", "globals", "exceptions",
     "coverage", "linalg", "eachindex_trim", "task_fields", "ptrcarry", "regressions", "exprs",
     "ir_cache", "progress", "hosts", "import_libraries", "ptrbytes", "ptrhash", "typeof_any",
     "getfield_any", "invoke_cycle", "reflection_rt", "rt_types", "printing", "runtime", "idset", "unset",

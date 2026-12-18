@@ -1,0 +1,21 @@
+Base.Experimental.@MethodTable(PublicDriverOverlay)
+function public_ambiguous end
+Base.Experimental.@overlay PublicDriverOverlay public_ambiguous(x::Int, y::Any) = x
+Base.Experimental.@overlay PublicDriverOverlay public_ambiguous(x::Any, y::Int) = y
+
+@testset "ambiguous overlay lookup" begin
+    CC = Core.Compiler
+    table = WasmCodegen.WasmMethodTable(Base.get_world_counter(), [PublicDriverOverlay])
+    sig = Tuple{typeof(public_ambiguous), Int, Int}
+    default = CC.findall(sig, table)
+    reference = CC.findall(sig, CC.OverlayMethodTable(table.world, PublicDriverOverlay))
+    @test default.ambig == reference.ambig
+    @test isempty(default.matches)
+    @static if VERSION >= v"1.14-"
+        inclusive = CC.findall(sig, table; include_ambiguous=true)
+        @test inclusive.ambig
+        @test Set(m.method.sig for m in inclusive.matches) ==
+              Set([Tuple{typeof(public_ambiguous), Int, Any},
+                   Tuple{typeof(public_ambiguous), Any, Int}])
+    end
+end

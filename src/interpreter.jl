@@ -93,21 +93,31 @@ struct WasmMethodTable <: CC.MethodTableView
 end
 WasmMethodTable(world::UInt, extensions=()) = WasmMethodTable(world, Runtime.overlay_tables(extensions))
 
+function lookup_methods(@nospecialize(sig::Type), mt::Union{Nothing,Core.MethodTable},
+                        world::UInt, limit::Int, include_ambiguous::Bool)
+    @static if VERSION >= v"1.14-"
+        return CC._findall(sig, mt, world, limit, include_ambiguous)
+    else
+        return CC._findall(sig, mt, world, limit)
+    end
+end
+
 # (`CC.OverlayMethodTable`'s, for a list of tables: the matches of each table but those a
 # match of an earlier table covers, up to the first table whose last match covers `sig`. The
 # patches installed as overlays (`install_trim_patches!`) are looked up as the methods a session
 # defines: in the native table, see `resident_matches`.)
-function CC.findall(@nospecialize(sig::Type), t::WasmMethodTable; limit::Int=-1)
+function CC.findall(@nospecialize(sig::Type), t::WasmMethodTable;
+                    limit::Int=-1, include_ambiguous::Bool=false)
     matches = Any[]
     min_world, max_world = typemin(UInt), typemax(UInt)
     ambig = false
     for mt in Union{Nothing,Core.MethodTable}[t.tables; nothing]
-        result = CC._findall(sig, mt, t.world, limit)
+        result = lookup_methods(sig, mt, t.world, limit, include_ambiguous)
         result === nothing && return nothing
         ms, amb = result.matches, result.ambig
         if resident_at(t.world)
             if mt === nothing
-                ms, amb = resident_matches(sig, ms, amb, t.world)
+                ms, amb = resident_matches(sig, ms, amb, t.world, include_ambiguous)
             else
                 # (the installed ones: in the native table; an ambiguity with them is not this table's)
                 n = length(ms)
@@ -156,13 +166,14 @@ end
 # that replaces none (a function the process lacks natively, a method of another signature),
 # Julia's own lookup of the methods of its function with it: of a table of stand-ins of them
 # (`resident_standins`, of the methods of `world`), each the real method's signature.
-function resident_matches(@nospecialize(sig), natives::Vector{Any}, ambig::Bool, world::UInt)
+function resident_matches(@nospecialize(sig), natives::Vector{Any}, ambig::Bool, world::UInt,
+                          include_ambiguous::Bool)
     swapped(m::Core.MethodMatch) =
         (o = get(RESIDENT_REPLACED, m.method, nothing)) === nothing ? m : overlay_match(sig, o, m.fully_covers)
     any(o -> typeintersect(sig, o.sig) !== Union{}, RESIDENT_ADDED) ||
         return Any[swapped(m::Core.MethodMatch) for m in natives], ambig
     s = resident_standins(world)
-    standins = CC._findall(sig, s.table, s.world, -1)
+    standins = lookup_methods(sig, s.table, s.world, -1, include_ambiguous)
     standins === nothing && return Any[], true
     # (the native methods it has no stand-ins of, of other functions, and the stand-ins' real ones)
     rest = Any[swapped(m::Core.MethodMatch) for m in natives if !haskey(s.mirrored, m.method)]

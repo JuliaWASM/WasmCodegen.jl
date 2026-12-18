@@ -292,9 +292,9 @@ function install_trim_patches!(; patches=TRIM_PATCHES, bindings=Pair{Symbol,Any}
     # session's patch replaces; or one the process lacks natively)
     w = Base.get_world_counter()
     for o in RESIDENT_OVERLAYS
-        current = CC._findall(o.sig, Runtime.WASM_METHODS, w, -1)
+        current = lookup_methods(o.sig, Runtime.WASM_METHODS, w, -1, false)
         current !== nothing && any(m -> m.method === o, current.matches) || continue
-        natives = CC._findall(o.sig, nothing, w, -1)
+        natives = lookup_methods(o.sig, nothing, w, -1, false)
         k = natives === nothing ? nothing : findfirst(m -> m.method.sig == o.sig, natives.matches)
         k === nothing ? push!(RESIDENT_ADDED, o) : (RESIDENT_REPLACED[natives.matches[k].method] = o)
     end
