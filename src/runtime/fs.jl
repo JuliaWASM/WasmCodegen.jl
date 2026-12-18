@@ -1940,6 +1940,28 @@ module BaseFS
 
 using ..Runtime: @wasm_method, original, Errno, entropy
 import ..FS
+import Base.Filesystem
+
+# Take the copy's mode from the source path: Wasm's descriptor stat has no permissions.
+function sendfile_path(src::AbstractString, dst::AbstractString, force::Bool)
+    src_file = nothing
+    dst_file = nothing
+    try
+        src_file = Filesystem.open(src, Filesystem.JL_O_RDONLY)
+        flags = Filesystem.JL_O_CREAT | Filesystem.JL_O_TRUNC | Filesystem.JL_O_WRONLY
+        force || (flags |= Filesystem.JL_O_EXCL)
+        dst_file = Filesystem.open(dst, flags, filemode(src))
+        bytes = filesize(stat(src_file))
+        return Filesystem.sendfile(dst_file, src_file, Int64(0), Int(bytes))
+    finally
+        if src_file !== nothing && isopen(src_file)
+            close(src_file)
+        end
+        if dst_file !== nothing && isopen(dst_file)
+            close(dst_file)
+        end
+    end
+end
 
 const UV_DIRENT = (0x00 => Cint(0), FS.FT_FILE => Cint(1), FS.FT_DIR => Cint(2), FS.FT_LINK => Cint(3),
                    FS.FT_STREAM => Cint(5), FS.FT_DGRAM => Cint(5), FS.FT_CHAR => Cint(6),
