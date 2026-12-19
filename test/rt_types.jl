@@ -8,7 +8,7 @@ module RTTypes
 struct Box{T}; x::T; end
 mutable struct MBox{T}; x::T; end
 struct Empty end
-primitive type Odd24 24 end   # (a primitive type of 3 bytes: not supported)
+primitive type Odd24 24 end   # (a primitive type of 24 bits, padded to 4 bytes on Julia 1.14)
 
 # (a TypeError's context, of a declared type of several)
 ctx_is(e::TypeError, s::String) = (c = e.context; c isa String && c == s)
@@ -141,7 +141,8 @@ function caught(f, i::Int)
                            e.func === :Type && ctx_is(e, "parameter") && e.expected === Type ? -20 :
                            e.func === :Tuple && ctx_is(e, "parameter") && e.expected === Type ? -30 : -40) +
                           (e.got === String ? -1 : e.got === 3 ? -2 : (g = e.got; g isa String && g == "a") ? -3 : 0) :
-        e isa ErrorException ? (msg_is(e, "too many parameters for type Array") ? -50 :
+        e isa ErrorException ? (msg_is(e, VERSION >= v"1.14-" ? "too many parameters for type `Array`: expected 1, got 2" :
+                                          "too many parameters for type Array") ? -50 :
                                 msg_is(e, "Tuple field type cannot be Union{}") ? -60 :
                                 msg_has(e, "closed-world limit") ? -70 : -80) : -90
     end
@@ -176,6 +177,8 @@ function uh_union(i::Int)
     h = i == 1 ? UH{UHU}(1) : i == 2 ? UH{UHU}(1, (2, nothing)) : UH{UHU}(1, (3, "s"))
     return (uh_isdefined(h), uh_read(h))
 end
+uh_type(a::Int) = uh_isdefined(UH{Tuple{Type{Int}}}(a))
+uh_exact(a::Int) = uh_isdefined(UH{Tuple{Core.Typeof(Int)}}(a))
 uh_bottom(a::Int) = uh_isdefined(UH{Union{}}(a))
 uh_bits(a::Int) = uh_isdefined(UH{NTuple{70,Int}}(a))
 # (a mutable type without pointers: natively a pointer, as here)
@@ -279,8 +282,11 @@ end
     @wtest RT.uh_mutable(1)
     @wtest RT.uh_mutable(2)
     # (natively a pointer, here no reference: refused, not answered wrong)
-    @test occursin("isdefined of a field of type Tuple{Type{Int64}}",
-                   unsupported_report(h -> RT.uh_isdefined(RT.UH{Tuple{Type{Int}}}(h)), (Int,)))
+    kind = VERSION >= v"1.14-" ? "Core.TypeEgal" : "Type"
+    @test occursin("isdefined of a field of type Tuple{$(kind){$Int}}", unsupported_report(RT.uh_exact, (Int,)))
+    @static if VERSION >= v"1.14-"
+        @wtest RT.uh_type(1)
+    end
     @test has_apply_type(wcompile(RT.bounded_caught, (Int,)), RT.Bounded, 1)
     @test has_apply_type(wcompile(RT.valparam_caught, (Int,)), Val, 1)
     @test has_apply_type(wcompile(RT.tupleparam_caught, (Int,)), Tuple, 2)

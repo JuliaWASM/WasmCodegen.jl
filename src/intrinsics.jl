@@ -614,9 +614,24 @@ its value as the module has it (in an object of the image, `C_GLOBALS`): no fina
 pending (`jl_gc_have_pending_finalizers`), one thread (`jl_n_threads`, ...).
 """
 function emit_cglobal!(fc::FnCtx, name::CGVal, @nospecialize(P))
-    s = isconstant(name) ? foreigncall_name(constant_value(name)) : nothing
+    isconstant(name) || unsupported("the global variable ", name.typ, " of the C runtime")
+    return emit_cglobal!(fc, constant_value(name), P)
+end
+
+function emit_cglobal!(fc::FnCtx, @nospecialize(target), @nospecialize(P))
+    # Only an omitted library selects the runtime. An unresolved library is still explicit.
+    if Meta.isexpr(target, :tuple) || target isa Tuple
+        parts = target isa Tuple ? target : target.args
+        length(parts) == 1 || unsupported("a C global with an explicit library: ", target)
+        target = only(parts)
+    end
+    s = target isa QuoteNode ? target.value : target
+    if s isa GlobalRef
+        v = const_global(fc.cgm.world.world, s.mod, s.name)
+        v === nothing || (s = something(v))
+    end
     s isa Symbol && haskey(C_GLOBALS, s) ||
-        unsupported("the global variable ", something(s, name.typ), " of the C runtime", foreigncall_hint(s))
+        unsupported("the global variable ", s, " of the C runtime", foreigncall_hint(s isa Symbol ? s : nothing))
     return object_ptr!(fc, const_value(fc, C_GLOBALS[s]), P)
 end
 

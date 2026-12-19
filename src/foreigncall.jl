@@ -177,6 +177,11 @@ function foreign_function(config::Config, name, lib)
     for ((n, l), f) in config.foreign_functions
         n === name && l == lib && return f
     end
+    if VERSION >= v"1.14-" && lib == Base.PCRE.PCRE_LIB && lib != "libpcre2-8"
+        # Julia names the platform's PCRE2 library explicitly. Keep the portable name
+        # in existing configurations, after an exact match for the call's library.
+        return foreign_function(config, name, "libpcre2-8")
+    end
     return nothing
 end
 

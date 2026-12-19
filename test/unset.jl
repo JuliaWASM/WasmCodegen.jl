@@ -91,3 +91,70 @@ end
         @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(f, (Int,))
     end
 end
+
+@static if VERSION >= v"1.14-"
+    function unset_memoryref(n::Int, atomic::Bool)
+        r = Core.memoryrefnew(Memory{Int}(undef, n))
+        Core.memoryrefunset!(r, atomic ? :monotonic : :not_atomic, false)
+        return n
+    end
+
+    function unset_error(atomic::Bool)
+        try
+            unset_memoryref(0, atomic)
+            return 0
+        catch e
+            return e isa BoundsError ? 1 : e isa ConcurrencyViolationError ? 2 : 3
+        end
+    end
+    function unset_atomic_union(n::Int)
+        m = AtomicMemory{Union{Nothing,Int}}(undef, n)
+        Core.memoryrefunset!(Core.memoryrefnew(m), :release, true)
+    end
+
+    function unset_slot(x, i)
+        m = Memory{typeof(x)}(undef, 3)
+        fill!(m, x)
+        r = Core.memoryrefnew(Core.memoryrefnew(m), i, true)
+        Core.memoryrefunset!(r, :not_atomic, true)
+        return isassigned(m, 1), isassigned(m, 2), isassigned(m, 3)
+    end
+    unset_slots(i::Int) = (unset_slot("s", i), unset_slot(("s", "t"), i), unset_slot(("s", i), i))
+    function unset_bits(n::Int)
+        m = Memory{Int}(undef, 1)
+        m[1] = n
+        Core.memoryrefunset!(Core.memoryrefnew(m), :not_atomic, false)
+        return m[1]
+    end
+    function unset_atomic(n::Int)
+        m = AtomicMemory{Any}(undef, 1)
+        r = Core.memoryrefnew(m)
+        Core.memoryrefset!(r, n, :monotonic, true)
+        Core.memoryrefunset!(r, :release, true)
+        return Core.memoryref_isassigned(r, :monotonic, true)
+    end
+
+    @testset "unsetting a memory reference" begin
+        @test unset_slots(2) === ntuple(_ -> (true, false, true), 3)
+        @test unset_bits(42) == 42
+        @test !unset_atomic(1)
+        @wtest unset_slots(2)
+        @wtest unset_bits(42)
+        @wtest unset_atomic(1)
+        @test_throws BoundsError unset_memoryref(0, false)
+        @test_throws ConcurrencyViolationError unset_memoryref(0, true)
+        @wtest unset_error(false)
+        @wtest unset_error(true)
+        err = try
+            WasmCodegen.compile(unset_atomic_union, (Int,))
+            nothing
+        catch e
+            e
+        end
+        @test err isa WasmCodegen.UnsupportedConstructs &&
+              occursin("unsetting an atomic union element", sprint(showerror, err))
+        @wtest unset_memoryref(1, false)
+        @wtest unset_memoryref(0, false)
+        @wtest unset_memoryref(0, true)
+    end
+end

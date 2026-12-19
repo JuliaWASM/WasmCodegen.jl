@@ -99,7 +99,11 @@ function show_simple_type_param(io::Base.IO, @nospecialize(p))
     end
 end
 function show_simple_type(io::Base.IO, @nospecialize(T))
-    if T isa DataType
+    if VERSION >= v"1.14-" && Base.isType(T)
+        print(io, Base.isTypeEgal(T) ? "Core.TypeEgal{" : "Type{")
+        show_simple_type_param(io, Base.type_parameter(T))
+        print(io, "}")
+    elseif T isa DataType
         print(io, T.name.name)
         if T !== T.name.wrapper && length(T.parameters) > 0
             print(io, "{")
@@ -496,6 +500,11 @@ end
 
 ## `Core.apply_type` and `new` of types known only at run time (see `reflection.jl`)
 
+new_has_hidden_fields(@nospecialize(C)) =
+    VERSION >= v"1.14-" && C isa DataType && Base.datatype_hashiddenfields(C)
+new_hidden_fields_message(C::DataType) =
+    string("new: ", nameof(C), " has hidden fields and can only be allocated by the runtime")
+
 """
     new_as(C, x1, …, xn)
 
@@ -508,6 +517,7 @@ function new_as end
 
 # (the generated body: checks in field order, then `new` of the checked values)
 function new_as_body(@nospecialize(C), n::Int)
+    new_has_hidden_fields(C) && return :(throw_error_message($(new_hidden_fields_message(C))))
     xs = [Symbol(:x, i) for i in 1:n]
     body = Expr(:block)
     for i in 1:n
@@ -710,7 +720,11 @@ function apply_type_check_body(@nospecialize(W), ps)
             push!(body.args, :(within_typevar($p, $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
                                throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), $p))))
         end
-        push!(body.args, :(error($(string("too many parameters for type ", U isa DataType ? String(U.name.name) : "")))))
+        name = U isa DataType ? String(U.name.name) : ""
+        msg = VERSION >= v"1.14-" ?
+            "too many parameters for type `$name`: expected $(length(vars)), got $(length(ps))" :
+            "too many parameters for type $name"
+        push!(body.args, :(error($msg)))
         return body
     end
     for (i, f, v) in apply_type_bounds(W, length(ps))

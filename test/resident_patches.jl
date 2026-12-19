@@ -311,9 +311,22 @@ end
                 programs = (:_boxed, :_mixed, :_called, :_invoked, :_param, :_static)
                 fs = [getglobal(Main, Symbol(T, s)) for T in targets for s in programs]
                 natives = [getglobal(Main, Symbol(N, s))(3) for N in references for s in programs]
-                run(f; world...) = (c = WasmCodegen.compile(f, (Int,); config, world...);
-                          (wasm_run(c, string(nameof(f)), 3; rettype=Int), length(c.cgm.diagnostics)))
-                stock = map(run, fs)
+                function run(f; world...)
+                    c = WasmCodegen.compile(f, (Int,); config, world...)
+                    if f in (Native3_boxed, Target3_boxed) && !isempty(c.cgm.diagnostics)
+                        @assert occursin("dynamic call", sprint(showerror, only(c.cgm.diagnostics).second))
+                    end
+                    return (wasm_run(c, string(nameof(f)), 3; rettype=Int), length(c.cgm.diagnostics))
+                end
+                stock, boxed = if VERSION >= v"1.14-"
+                    # Compile the reference and the patched calls in the same world.
+                    WasmCodegen.with_trim_patches(; patches=[WasmCodegen.TRIM_PATCHES; config.extra_patches],
+                                                  bindings=BINDINGS) do _, _
+                        map(run, fs), run(Native3_boxed)
+                    end
+                else
+                    map(run, fs), nothing
+                end
                 wpre = Base.get_world_counter()
                 install_trim_patches!(patches=[WasmCodegen.TRIM_PATCHES; $(repr(patch))], bindings=BINDINGS)
                 resident = map(run, fs)
@@ -325,11 +338,19 @@ end
                 table = WasmCodegen.WasmMethodTable(w)
                 tail(m) = string(Base.unwrap_unionall(m.method.sig).parameters[2:end], m.sparams)
                 lookups = Bool[]
+                if VERSION >= v"1.14-"
+                    sig = Tuple{typeof(Target3.wait_forever), Float64, Float64}
+                    patched = CC.findall(sig, table; include_ambiguous=true)
+                    refsig = Tuple{typeof(Native3.wait_forever), Float64, Float64}
+                    reference = CC.findall(refsig, CC.InternalMethodTable(w); include_ambiguous=true)
+                    push!(lookups, patched.ambig && length(patched.matches) == 2 &&
+                                   sort(map(tail, patched.matches)) == sort(map(tail, reference.matches)))
+                end
                 for (T, N) in ((Target1, Native1), (Target2, Native2), (Target3, Native3), (Target4, Native4)), args in
                         ((Number, Number), (Int, Int), (Float64, Float64), (Int, Float64), (Float64, Int),
                          (Any, Number), (Int, Any), (Any, Any), (Int, String), (Integer, Integer), (Number, String))
                     r = CC.findall(Tuple{typeof(T.wait_forever), args...}, table)
-                    n = CC._findall(Tuple{typeof(N.wait_forever), args...}, nothing, w, -1)
+                    n = WasmCodegen.lookup_methods(Tuple{typeof(N.wait_forever), args...}, nothing, w, -1, false)
                     ordered = r !== nothing && all(((i, j),) -> !Base.morespecific(r.matches[j].method, r.matches[i].method),
                                                    [(i, j) for i in eachindex(r.matches) for j in i+1:length(r.matches)])
                     push!(lookups, ordered && n !== nothing && sort(map(tail, r.matches)) == sort(map(tail, n.matches)) &&
@@ -350,10 +371,10 @@ end
                 @eval Target6 wait_forever(x::Int) = 2
                 @eval Target7 wait_forever(x::Int) = 2
                 append!(since, [run(Target6_latest)[1], run(Target7_latest)[1]])
-                print(repr((stock, resident, natives, lookups, worlds, before, since)))
+                print(repr((stock, resident, natives, lookups, worlds, before, since, boxed)))
                 """)
             cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $script`
-            stock, resident, natives, lookups, worlds, before, since = eval(Meta.parse(read(cmd, String)))
+            stock, resident, natives, lookups, worlds, before, since, boxed = eval(Meta.parse(read(cmd, String)))
             @test resident == stock
             @test all(lookups)
             # (and natively with the methods defined, where a session's module computes it: not a
@@ -363,7 +384,15 @@ end
             end
             @test count(((_, d),) -> d == 0, stock) >= 18
             # (the call of two methods ambiguous over its types, of another more specific of its values)
-            @test resident[13][1] == natives[13] == 3
+            @test natives[13] == 3
+            if boxed !== nothing && boxed[2] != 0
+                # Julia 1.14 can leave this partially ambiguous call dynamic even without patches.
+                @test resident[13] == boxed
+                @test first(boxed[1]) === :trap
+                @test_broken resident[13][1] == natives[13]
+            else
+                @test resident[13][1] == natives[13]
+            end
             # (the static parameters of a method the patch replaces, declared in another order: of a
             # call of an abstract argument type; of one by dispatch, which a session's module does not
             # compile either, natively 11)

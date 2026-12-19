@@ -26,17 +26,23 @@ const UNARY_AND_BINARY = accepted(s -> ccall(:jl_is_unary_and_binary_operator, C
 const SYNTACTIC = accepted(s -> ccall(:jl_is_syntactic_operator, Cint, (Cstring,), s), SYNTACTIC_LIST)
 const PRECEDENCE = Dict{String,Int}(op => p for op in first.(PRECEDENCE_LIST)
                                     for p in (Int(ccall(:jl_operator_precedence, Cint, (Cstring,), op)),) if p != 0)
-const SUFFIX_CHARS = Set{UInt32}(c for c in OP_SUFFIX_CHARS if ccall(:jl_op_suffix_char, Cint, (UInt32,), c) != 0)
+@static if VERSION >= v"1.14-"
+    # Keep the suffixes the parser accepts, including new code points, in a run table
+    # like the other Unicode predicates.
+    const OP_SUFFIX = UnicodeData.runs(c -> ccall(:jl_op_suffix_char, Cint, (UInt32,), c))
+    op_suffix_char(c::UInt32) = Cint(UnicodeData.lookup(OP_SUFFIX, c, Int8(0)))
+else
+    const SUFFIX_CHARS = Set{UInt32}(c for c in OP_SUFFIX_CHARS if ccall(:jl_op_suffix_char, Cint, (UInt32,), c) != 0)
 
-# utf8proc's categories of combining marks (Mn, Mc, Me)
-const MARKS = (Int32(Base.Unicode.UTF8PROC_CATEGORY_MN), Int32(Base.Unicode.UTF8PROC_CATEGORY_MC),
-               Int32(Base.Unicode.UTF8PROC_CATEGORY_ME))
+    # utf8proc's categories of combining marks (Mn, Mc, Me)
+    const MARKS = (Int32(Base.Unicode.UTF8PROC_CATEGORY_MN), Int32(Base.Unicode.UTF8PROC_CATEGORY_MC),
+                   Int32(Base.Unicode.UTF8PROC_CATEGORY_ME))
 
-"`jl_op_suffix_char(c)`: whether the character `c` can follow an operator as part of it."
-function op_suffix_char(c::UInt32)
-    (c < 0xa1 || c > 0x10ffff) && return Cint(0)
-    UnicodeData.category(c) in MARKS && return Cint(1)
-    return Cint(c in SUFFIX_CHARS)
+    function op_suffix_char(c::UInt32)
+        (c < 0xa1 || c > 0x10ffff) && return Cint(0)
+        UnicodeData.category(c) in MARKS && return Cint(1)
+        return Cint(c in SUFFIX_CHARS)
+    end
 end
 
 # `strip-op-suffix`: the name before its first suffix character (unless that is the first)

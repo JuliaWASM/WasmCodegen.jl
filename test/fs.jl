@@ -433,7 +433,6 @@ function fs_edges(k::Int, out::IO)
     rec("jl_fs_write ", n1, " ", n2, " ", position(f), " ", repr(read(w, String)))
     # (whole seconds: Node's WASI sets no fraction)
     attempt(() -> (Base.Filesystem.futime(f, 100.0, 200.0); mtime(w)), "futime")
-    attempt(() -> (Base.Filesystem.futime(f, NaN, NaN); mtime(w)), "futime NaN")
     attempt(() -> (Base.Filesystem.futime(f, Inf, 1.0); mtime(w)), "futime Inf")
     close(f)
     g = Base.Filesystem.open(w, Base.Filesystem.JL_O_RDONLY)
@@ -454,13 +453,14 @@ end
 fs_edges(k::Int) = (out = IOBuffer(); fs_edges(k, out); String(take!(out)))
 edges_print(k::Int) = (fs_edges(k, Core.stdout); Int32(0))
 
-# a time before 1970: natively set, over WASI (unsigned times) EINVAL
-function before_epoch(k::Int)
+# WASI rejects negative times and NaN. Native libuv can convert NaN to zero.
+function invalid_time(k::Int)
     f = joinpath(ROOT, string("t", k))
     write(f, "")
     h = Base.Filesystem.open(f, Base.Filesystem.JL_O_RDWR)
     r = try
-        Base.Filesystem.futime(h, -1.5, -1.5)
+        t = k == 1 ? -1.5 : NaN
+        Base.Filesystem.futime(h, t, t)
         Int32(0)
     catch e
         e isa Base.IOError ? (print(Core.stdout, e.msg); e.code) : Int32(1)
@@ -1061,9 +1061,10 @@ end
     for (n, w) in zip(split(expected, '\n'), split(LAST_OUTPUT[], '\n'))
         n == w || println(Core.stdout, "paths: native ", repr(n), "\n wasm ", repr(w))
     end
-    # (a time before 1970: EINVAL, where natively it is set)
-    @test run_fs(before_epoch, 1) == Base.UV_EINVAL
-    @test LAST_OUTPUT[] == "futime: invalid argument (EINVAL)"
+    for k in (1, 2)
+        @test run_fs(invalid_time, k) == Base.UV_EINVAL
+        @test LAST_OUTPUT[] == "futime: invalid argument (EINVAL)"
+    end
     # the modes asked of a host with modes (seams, for this test only): as natively given,
     # under umasks 0o022 and 0o077 (natively the process's, set for the call)
     with_umask(f, m) = (old = ccall(:umask, Cuint, (Cuint,), m); try f() finally ccall(:umask, Cuint, (Cuint,), old) end)

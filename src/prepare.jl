@@ -199,6 +199,61 @@ function is_type_computation(stmt::Expr, flag)
     return false
 end
 
+@static if VERSION >= v"1.14-"
+    const PARTITION_STORES = IdDict(Core.setglobal_partition => Core.setglobal!,
+                                    Core.swapglobal_partition => Core.swapglobal!,
+                                    Core.modifyglobal_partition => Core.modifyglobal!,
+                                    Core.replaceglobal_partition => Core.replaceglobal!,
+                                    Core.setglobalonce_partition => Core.setglobalonce!)
+
+    # In a closed world the owner names the same slot for the lifetime of the module.
+    # An imported read retains its original name for UndefVarError.
+    binding_ref(p::Core.BindingPartition) = Base.partition_owner(p).globalref
+    function global_access(@nospecialize(stmt))
+        stmt isa Core.BindingPartition && return binding_ref(stmt)
+        if Meta.isexpr(stmt, :(=)) && stmt.args[1] isa Core.BindingPartition
+            g = binding_ref(stmt.args[1])
+            return Expr(:call, Core.setglobal!, QuoteNode(g.mod), QuoteNode(g.name), stmt.args[2])
+        end
+        stmt isa Expr || return stmt
+        if stmt.head === :foreigncall || stmt.head === :foreignglobal
+            target = stmt.args[1]
+            if Meta.isexpr(target, :tuple)
+                stmt.args[1] = Expr(:tuple, (x isa Core.BindingPartition ? binding_ref(x) : x for x in target.args)...)
+            end
+        end
+        stmt.head in (:call, :invoke_modify) || return stmt
+        i = stmt.head === :call ? 1 : 2
+        f = stmt.args[i]
+        f isa GlobalRef && f.mod === Core && isdefined(Core, f.name) && (f = getglobal(Core, f.name))
+        if f === Core.getglobal_partition
+            g = stmt.args[2].value::GlobalRef
+            return Expr(:call, Core.getglobal, QuoteNode(g.mod), QuoteNode(g.name), stmt.args[4])
+        elseif f === Core.isdefinedglobal_partition
+            g = binding_ref(stmt.args[2].value)
+            return Expr(:call, Core.isdefinedglobal, QuoteNode(g.mod), QuoteNode(g.name), true, stmt.args[3])
+        elseif haskey(PARTITION_STORES, f)
+            g = binding_ref(stmt.args[i+1].value)
+            return Expr(stmt.head, stmt.args[1:i-1]..., PARTITION_STORES[f],
+                        QuoteNode(g.mod), QuoteNode(g.name), stmt.args[i+2:end]...)
+        end
+        return stmt
+    end
+
+    function resolve_globals!(ir::CC.IRCode)
+        for i in 1:length(ir.stmts)
+            stmt = ir.stmts[i][:stmt]
+            refs = CC.userefs(stmt)
+            for ref in refs
+                x = ref[]
+                x isa Core.BindingPartition && (ref[] = binding_ref(x))
+            end
+            ir.stmts[i][:stmt] = global_access(refs[])
+        end
+        return ir
+    end
+end
+
 """
     prepare_ir(world, mi, exceptions) -> IRCode
 
@@ -206,6 +261,7 @@ The IR of `mi`, ready for structurizing (exceptions as the program uses them).
 """
 function prepare_ir(w::ClosedWorld, mi::Core.MethodInstance, exceptions::Symbol=:none)
     ir = get_ircode(w, mi)
+    VERSION >= v"1.14-" && resolve_globals!(ir)
     # (where nothing catches, handlers are dropped; where nothing reads what is caught, the
     # exceptions are not built: see `exceptions.jl`)
     exceptions === :none && (ir = strip_exception_handling!(ir))
