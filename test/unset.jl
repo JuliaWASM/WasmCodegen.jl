@@ -99,6 +99,19 @@ end
         return n
     end
 
+    function unset_error(atomic::Bool)
+        try
+            unset_memoryref(0, atomic)
+            return 0
+        catch e
+            return e isa BoundsError ? 1 : e isa ConcurrencyViolationError ? 2 : 3
+        end
+    end
+    function unset_atomic_union(n::Int)
+        m = AtomicMemory{Union{Nothing,Int}}(undef, n)
+        Core.memoryrefunset!(Core.memoryrefnew(m), :release, true)
+    end
+
     function unset_slot(x, i)
         m = Memory{typeof(x)}(undef, 3)
         fill!(m, x)
@@ -130,6 +143,16 @@ end
         @wtest unset_atomic(1)
         @test_throws BoundsError unset_memoryref(0, false)
         @test_throws ConcurrencyViolationError unset_memoryref(0, true)
+        @wtest unset_error(false)
+        @wtest unset_error(true)
+        err = try
+            WasmCodegen.compile(unset_atomic_union, (Int,))
+            nothing
+        catch e
+            e
+        end
+        @test err isa WasmCodegen.UnsupportedConstructs &&
+              occursin("unsetting an atomic union element", sprint(showerror, err))
         @wtest unset_memoryref(1, false)
         @wtest unset_memoryref(0, false)
         @wtest unset_memoryref(0, true)
