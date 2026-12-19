@@ -112,8 +112,8 @@ The atomic operations on a field (`swapfield!`, `modifyfield!`, `replacefield!`,
 `setfieldonce!`), on a memory's element (`memoryrefswap!`, `memoryrefmodify!`,
 `memoryrefreplace!`, `memoryrefsetonce!`, of `@atomic m[i] ...` on an `AtomicMemory`) and on a
 global of a binding known at compile time (`swapglobal!`, `modifyglobal!`, `replaceglobal!`,
-`setglobalonce!`): with one thread, the reads and writes they are, in order (orderings do not
-matter, and are not checked).
+`setglobalonce!`): with one thread, the reads and writes they are, in order. Global
+accesses still check their orderings before touching the binding.
 """
 function emit_atomic!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecialize(typ))
     kind, op = ATOMIC_BUILTINS[f]
@@ -141,6 +141,8 @@ function emit_atomic!(fc::FnCtx, @nospecialize(f), args::Vector{Any}, @nospecial
         m, s = args[1], args[2]
         (m isa CGVal && s isa CGVal && isconstant(m) && isconstant(s)) ||
             unsupported(f, " of a binding not known at compile time")
+        first_order = op === :swap || op === :setonce ? 4 : 5
+        global_order_error!(fc, nameof(f), args, first_order, true, true) && return bottom()
         ref = GlobalRef(constant_value(m), constant_value(s))
         get = () -> operand(fc, ref)
         set! = v -> set_global_var!(fc, ref, v)
@@ -448,10 +450,11 @@ function store_order_error!(fc::FnCtx, @nospecialize(T), k::Int, atomic::CGVal)
     return store_order_error!(fc, field_atomic, atomic, msg)
 end
 
+# Atomicity is a Bool for fields and memory, a nonzero order rank for globals.
 function store_order_error!(fc::FnCtx, expected::Bool, atomic::CGVal, msg::String)
     err() = throw_error!(fc, Runtime.throw_concurrency_error, () -> const_value(fc, msg))
     if isconstant(atomic)
-        constant_value(atomic) == expected && return false
+        !iszero(constant_value(atomic)) == expected && return false
         err()
         return true
     end
@@ -459,6 +462,38 @@ function store_order_error!(fc::FnCtx, expected::Bool, atomic::CGVal, msg::Strin
     expected && emit!(fc.b, :i32_eqz)
     if!(fc.b); err(); end!(fc.b)
     return false
+end
+
+function global_order!(fc::FnCtx, name::Symbol, value::CGVal, load::Bool, store::Bool)
+    order = checked_value!(fc, name, Symbol, value)
+    order.kind === Bottom && return order
+    if isconstant(order)
+        rank = Runtime.global_order(constant_value(order), load, store)
+        rank < 0 && return throw_error!(fc, Runtime.throw_concurrency_error,
+                                        () -> const_value(fc, "invalid atomic ordering"))
+        return const_value(fc, rank)
+    end
+    return call_runtime!(fc, Runtime.checked_global_order,
+                         CGVal[order, const_value(fc, load), const_value(fc, store)])
+end
+
+function global_order_error!(fc::FnCtx, name::Symbol, args, i::Int, load::Bool, store::Bool)
+    length(args) < i && return false
+    order = global_order!(fc, name, args[i], load, store)
+    order.kind === Bottom && return true
+    if length(args) > i
+        failure = global_order!(fc, name, args[i+1], true, false)
+        failure.kind === Bottom && return true
+        push_val!(fc, failure); push_val!(fc, order); emit!(fc.b, :i32_gt_s)
+        if!(fc.b)
+        throw_error!(fc, Runtime.throw_concurrency_error, () -> const_value(fc, "invalid atomic ordering"))
+        end!(fc.b)
+    end
+    action = store ? "written" : name === :getglobal ? "read" : "accessed"
+    store_order_error!(fc, true, order, "$name: module binding cannot be $action non-atomically") &&
+        return true
+    return length(args) > i &&
+        store_order_error!(fc, true, failure, "$name: module binding cannot be accessed non-atomically")
 end
 
 ## builtins
@@ -660,14 +695,17 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
     elseif f === Core.getglobal
         m, s = args[1], args[2]
         (isconstant(m) && isconstant(s)) || unsupported("getglobal of a binding not known at compile time")
+        global_order_error!(fc, :getglobal, args, 3, true, false) && return bottom()
         return operand(fc, GlobalRef(constant_value(m), constant_value(s)))
     elseif isdefined(Core, :isdefinedglobal) && f === getfield(Core, :isdefinedglobal)
         m, s = args[1], args[2]
         (isconstant(m) && isconstant(s)) || unsupported("isdefinedglobal of a binding not known at compile time")
+        global_order_error!(fc, :isdefined, args, 4, true, false) && return bottom()
         return isdefined_global!(fc, GlobalRef(constant_value(m), constant_value(s)))
     elseif f === Core.setglobal!
         m, s = args[1], args[2]
         (isconstant(m) && isconstant(s)) || unsupported("setglobal! of a binding not known at compile time")
+        global_order_error!(fc, :setglobal!, args, 4, false, true) && return bottom()
         return set_global_var!(fc, GlobalRef(constant_value(m), constant_value(s)), args[3])
     elseif f === Core.memoryrefnew
         return outlined_memoryrefnew!(fc, args)

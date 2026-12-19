@@ -227,10 +227,11 @@ end
         f = stmt.args[i]
         f isa GlobalRef && f.mod === Core && isdefined(Core, f.name) && (f = getglobal(Core, f.name))
         if f === Core.getglobal_partition
-            return stmt.args[2].value::GlobalRef
+            g = stmt.args[2].value::GlobalRef
+            return Expr(:call, Core.getglobal, QuoteNode(g.mod), QuoteNode(g.name), stmt.args[4])
         elseif f === Core.isdefinedglobal_partition
             g = binding_ref(stmt.args[2].value)
-            return Expr(:call, Core.isdefinedglobal, QuoteNode(g.mod), QuoteNode(g.name))
+            return Expr(:call, Core.isdefinedglobal, QuoteNode(g.mod), QuoteNode(g.name), true, stmt.args[3])
         elseif haskey(PARTITION_STORES, f)
             g = binding_ref(stmt.args[i+1].value)
             return Expr(stmt.head, stmt.args[1:i-1]..., PARTITION_STORES[f],

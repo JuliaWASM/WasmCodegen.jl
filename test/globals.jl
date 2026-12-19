@@ -124,3 +124,75 @@ gq_public() = (Base.isdeprecated(@__MODULE__, :GQ_OLD), Base.isdeprecated(@__MOD
     @wtest gq_isconst()
     @wtest gq_public()
 end
+
+@static if VERSION >= v"1.14-"
+    global ordered_slot::Int = 7
+    function ordered_access(i::Int)
+        global ordered_slot = 7
+        order = i == 1 ? :monotonic : i == 2 ? :not_atomic : i == 3 ? :acquire : :release
+        read = try
+            getglobal(@__MODULE__, :ordered_slot, order)
+        catch e
+            e isa ConcurrencyViolationError ? -1 : -2
+        end
+        defined = try
+            Int(Core.isdefinedglobal(@__MODULE__, :ordered_slot, true, order))
+        catch e
+            e isa ConcurrencyViolationError ? -1 : -2
+        end
+        write = try
+            Core.setglobal!(@__MODULE__, :ordered_slot, 8, order)
+        catch e
+            e isa ConcurrencyViolationError ? -1 : -2
+        end
+        return read, defined, write, ordered_slot
+    end
+
+    function ordered_modify(valid::Bool)
+        global ordered_slot = 7
+        try
+            Core.modifyglobal!(@__MODULE__, :ordered_slot, +, 1, valid ? :acquire_release : :unordered)
+        catch e
+            e isa ConcurrencyViolationError || return -1
+        end
+        return ordered_slot
+    end
+
+    function ordered_replace(valid::Bool)
+        global ordered_slot = 7
+        try
+            Core.replaceglobal!(@__MODULE__, :ordered_slot, 7, 8, :monotonic,
+                                valid ? :monotonic : :acquire)
+        catch e
+            e isa ConcurrencyViolationError || return -1
+        end
+        return ordered_slot
+    end
+
+    function order_type(valid::Bool)
+        global ordered_slot = 7
+        try
+            Core.setglobal!(@__MODULE__, :ordered_slot, 8, valid ? :release : 1)
+        catch e
+            e isa TypeError || return -1
+        end
+        return ordered_slot
+    end
+
+    @testset "global access orderings" begin
+        @test ordered_access(2) == (-1, -1, -1, 7)
+        @wtest ordered_access(1)
+        @wtest ordered_access(2)
+        @wtest ordered_access(3)
+        @wtest ordered_access(4)
+        src = only(code_typed(ordered_modify, (Bool,))).first
+        @test any(s -> Meta.isexpr(s, :invoke_modify) &&
+                       s.args[2] == GlobalRef(Core, :modifyglobal_partition), src.code)
+        @wtest ordered_modify(true)
+        @wtest ordered_modify(false)
+        @wtest ordered_replace(true)
+        @wtest ordered_replace(false)
+        @wtest order_type(true)
+        @wtest order_type(false)
+    end
+end

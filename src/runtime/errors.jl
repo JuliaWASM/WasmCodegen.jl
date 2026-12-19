@@ -35,6 +35,25 @@ function checked_store_order(order::Symbol)
     atomic === nothing && throw(ConcurrencyViolationError("invalid atomic ordering"))
     return atomic
 end
+
+# Failure orderings are loads and cannot rank above the successful update.
+function global_order(order::Symbol, load::Bool, store::Bool)::Int32
+    order === :not_atomic && return 0
+    order === :unordered && load != store && return 1
+    order === :monotonic && return 2
+    order === :acquire && load && return 3
+    order === :release && store && return 4
+    order === :acquire_release && load && store && return 5
+    order === :sequentially_consistent && return 6
+    return -1
+end
+
+function checked_global_order(order::Symbol, load::Bool, store::Bool)
+    rank = global_order(order, load, store)
+    rank < 0 && throw_concurrency_error("invalid atomic ordering")
+    return rank
+end
+
 # a Memory of `n` elements: negative, or larger than a Wasm array
 @noinline throw_memory_size_error(n::Int) = n < 0 ?
     throw(ArgumentError("invalid GenericMemory size: the number of elements is either negative or too large for system address width")) :
