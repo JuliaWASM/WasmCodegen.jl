@@ -338,6 +338,14 @@ end
                 table = WasmCodegen.WasmMethodTable(w)
                 tail(m) = string(Base.unwrap_unionall(m.method.sig).parameters[2:end], m.sparams)
                 lookups = Bool[]
+                if VERSION >= v"1.14-"
+                    sig = Tuple{typeof(Target3.wait_forever), Float64, Float64}
+                    patched = CC.findall(sig, table; include_ambiguous=true)
+                    refsig = Tuple{typeof(Native3.wait_forever), Float64, Float64}
+                    reference = CC.findall(refsig, CC.InternalMethodTable(w); include_ambiguous=true)
+                    push!(lookups, patched.ambig && length(patched.matches) == 2 &&
+                                   sort(map(tail, patched.matches)) == sort(map(tail, reference.matches)))
+                end
                 for (T, N) in ((Target1, Native1), (Target2, Native2), (Target3, Native3), (Target4, Native4)), args in
                         ((Number, Number), (Int, Int), (Float64, Float64), (Int, Float64), (Float64, Int),
                          (Any, Number), (Int, Any), (Any, Any), (Int, String), (Integer, Integer), (Number, String))
