@@ -55,3 +55,16 @@ end
     world = W.collect_world([mi]; world=Base.get_world_counter(), verify=:off)
     @test haskey(world.sources, mi)
 end
+
+@static if VERSION >= v"1.14-"
+    const KIND_TYPES = Union{Type{Tuple{Int}},Core.TypeEgal{Float64}}[
+        Tuple{S} where S<:Int, Tuple{Int}, Float64]
+    kind_isa(i::Int) = (i,) isa KIND_TYPES[i]
+
+    @testset "isa with equal but distinct type objects" begin
+        @test KIND_TYPES[1] == KIND_TYPES[2] && KIND_TYPES[1] !== KIND_TYPES[2]
+        @wtest kind_isa(1)
+        @wtest kind_isa(2)
+        @wtest kind_isa(3)
+    end
+end

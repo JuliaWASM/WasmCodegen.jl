@@ -773,15 +773,18 @@ function emit_typeof!(fc::FnCtx, x::CGVal, @nospecialize(typ))
 end
 
 """
-`x isa t` of a type `t` not known at compile time. One of a few (of static type
-`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is): of the one it is. Any
-other type object (`T::DataType`), and a value that is not a type, for which `x isa T` is
-`typeof(x) <: T` (for a type, it is also `Type{x} <: T`): from the tables of `typeof` and of
-subtyping.
+`x isa t` for a union of exact type objects can select the case by identity. An
+equality kind can have distinct representatives. For other type objects, use the
+subtype table when `x` cannot itself be a type and `typeof(x) <: t` suffices.
 """
 function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
-    if isempty(Ts) || !all(S -> is_type_kind(S) && !(type_kind_parameter(S) isa TypeVar), Ts)
+    exact = @static if VERSION >= v"1.14-"
+        all(S -> unique_type_parameter(S) !== nothing, Ts)
+    else
+        all(S -> is_type_kind(S) && !(type_kind_parameter(S) isa TypeVar), Ts)
+    end
+    if isempty(Ts) || !exact
         t.typ <: Type && typeintersect(x.typ, Type) === Union{} ||
             unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
         return emit_subtype!(fc, emit_typeof!(fc, x, DataType), t)
