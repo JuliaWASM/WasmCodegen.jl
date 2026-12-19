@@ -70,11 +70,15 @@ dyn_count(n::Int) = dyn_eq(cyc_id(Any[Any[n], Int[2]]), cyc_id(Any[Any[n], Int[2
     mi = WasmCodegen.entry_instance(cyc_count, (Int,))
     args = VERSION >= v"1.13-" ? (WasmCodegen.CC.TRIM_UNSAFE, false) : (WasmCodegen.CC.TRIM_UNSAFE,)
     raw = WasmCodegen.CC.typeinf_ext_toplevel(Any[mi], UInt[Base.get_world_counter()], args...)
-    # Julia 1.14 returns the code and cache entries separately and enqueues unprepared
-    # invokes itself in trim mode. Earlier versions leave the invokes for us to link.
+    # Julia 1.14 enqueues bare invokes in trim mode. Look for their code in
+    # the emitted entries, since the separate cache also includes uncompiled methods.
     @static if VERSION >= v"1.14-"
         code, _ = raw
-        @test any(item -> item isa Core.CodeInstance && WasmCodegen.CC.get_ci_mi(item) === mi, code)
+        emitted = Set(WasmCodegen.CC.get_ci_mi(ci) for ci in code if ci isa Core.CodeInstance)
+        targets = [WasmCodegen.invoked_instance(st) for src in code if src isa Core.CodeInfo
+                   for st in src.code if WasmCodegen.invoked_instance(st) !== nothing]
+        @test !isempty(targets)
+        @test all(in(emitted), targets)
     else
         @test !isempty(WasmCodegen.uncompiled_invoke_targets(raw, Base.get_world_counter()))
     end
