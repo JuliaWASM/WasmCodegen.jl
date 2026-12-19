@@ -273,7 +273,7 @@ type_sizeof(i::Int) = try sizeof(RT_TYPES[i]) catch err; err isa ErrorException 
 # a `getproperty` of the type's own
 struct RPair{A,B}; a::A; b::B; end
 struct RWidget end
-Base.getproperty(::Type{RWidget}, s::Symbol) = s === :super ? Signed : getfield(RWidget, s)
+Base.getproperty(::Core.Typeof(RWidget), s::Symbol) = s === :super ? Signed : getfield(RWidget, s)
 const RT_ODD = DataType[Base.unwrap_unionall(RPair{Int}), RWidget, RPt]
 odd_types(i::Int) = (T = RT_ODD[i]; (isdefined(T, :types), isdefined(T, :name),
                                      try length(getfield(T, :types)) catch err; err isa UndefRefError ? -1 : -2 end))
@@ -285,7 +285,7 @@ dt_instance(i::Int) = isdefined(DataType[Int, Nothing, RWidget][i], :instance)
 dt_nofield(i::Int) = isdefined(rdt(i), Core.compilerbarrier(:const, fieldcount(DataType) + 1))
 # (of a struct, an index past its fields; of types all of one kind)
 struct_nofield(x::Int) = (isdefined(RPt(x, x), Core.compilerbarrier(:const, 3)), isdefined(RPt(x, x), Core.compilerbarrier(:const, 0)))
-const RT_ONEKIND = Union{Type{Int},Type{Nothing}}[Int, Nothing]
+const RT_ONEKIND = Union{Core.Typeof(Int),Core.Typeof(Nothing)}[Int, Nothing]
 onekind_isdefined(i::Int) = (isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 1)), isdefined(RT_ONEKIND[i], Core.compilerbarrier(:const, 5)))
 const_isdefined(i::Int) = isdefined(Int, Core.compilerbarrier(:const, 1))
 # (a TypeName with fields that are not set)
@@ -313,6 +313,7 @@ un_fields(i::Int) = (U = RT_UNS[i]::Union; (length(Base.uniontypes(U)), U.a === 
         @wtest odd_super(i)
     end
     # (the table's function itself, past the type's `getproperty`)
+    @test RWidget.super === Signed
     @test getfield(WasmCodegen.Runtime.datatype_super(RWidget), :v) === Any
     @wtest abs_isdefined(1)
     for i in 1:3
