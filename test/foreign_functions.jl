@@ -253,3 +253,17 @@ ff_declared(x::Int32) = ccall((:answer, "ff_declared"), Int32, ()) + x
     c = WasmCodegen.compile(ff_compiles, (); config = toy(shell_first_mutables = true))
     @test wasm_run(c, "ff_compiles"; rettype = Bool) === true
 end
+
+runtime_global() = cglobal(:jl_n_threads, Cint) != C_NULL
+external_global() = cglobal((:jl_n_threads, "missing_library"), Cint) != C_NULL
+@static if VERSION >= v"1.14-"
+    global global_library::String = "missing_library"
+    indirect_global() = cglobal((:jl_n_threads, global_library), Cint) != C_NULL
+end
+@testset "C globals belong to a library" begin
+    @wtest runtime_global()
+    @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(external_global, ())
+    @static if VERSION >= v"1.14-"
+        @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(indirect_global, ())
+    end
+end

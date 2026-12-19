@@ -1174,7 +1174,7 @@ function emit_expr!(fc::FnCtx, ex::Expr, @nospecialize(typ))
     elseif head === :foreigncall
         return emit_foreigncall!(fc, ex, typ)
     elseif VERSION >= v"1.14-" && head === :foreignglobal
-        return emit_cglobal!(fc, foreigncall_name(ex.args[1]), typ)
+        return emit_cglobal!(fc, ex.args[1], typ)
     elseif head === :cfunction
         return emit_cfunction!(fc, ex, typ)
     elseif head in NOOP_HEADS
