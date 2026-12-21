@@ -5,7 +5,7 @@
 module SplatContainerTests
 
 using Test
-using ..Main: @wtest, WasmCodegen, wcompile, test_config
+using ..Main: @wtest, WasmCodegen, wcompile, test_config, wasm_run, LAST_OUTPUT
 
 mutable struct Mut; x::Int; end
 const MUT = Mut(9)
