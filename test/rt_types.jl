@@ -155,6 +155,34 @@ struct Bounded2{T<:Integer,S<:Integer} end
 toomany2(i::Int) = (x = PARAMS[i]; T = Bounded2{x, Int, Int}; T === Bounded2{Int,Int} ? 1 : 0)
 toomany2_caught(i::Int) = caught(toomany2, i)
 
+# of more parameters than 16 (SciMLBase's `ODESolution` has 18), the errors of the last ones
+# included: a bound, a parameter that may not be one; and of `Tuple`
+struct Wide{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q<:Union{Int,String},R} end
+const WIDE = Any[1, "a", 2.0, 'c']
+const WPARAMS = Any[Int, String, 3, "a", Float64]
+wide_of(@nospecialize(T), @nospecialize(Q), @nospecialize(R)) = Wide{Int,2,T,T,T,T,T,T,T,T,T,T,T,T,T,T,Q,R}
+function wide(i::Int, j::Int, k::Int)
+    T = wide_of(typeof(WIDE[i]), WPARAMS[j], WPARAMS[k])
+    I, S = Int, String
+    return T === Wide{Int,2,I,I,I,I,I,I,I,I,I,I,I,I,I,I,I,S} ? 1 : T === Wide{Int,2,S,S,S,S,S,S,S,S,S,S,S,S,S,S,S,3} ? 2 :
+           T === Wide{Int,2,I,I,I,I,I,I,I,I,I,I,I,I,I,I,S,I} ? 3 : 0
+end
+function wide_caught(i::Int, j::Int, k::Int)
+    try
+        wide(i, j, k)
+    catch e
+        e isa TypeError ? (e.func === :Wide && ctx_is(e, "Q") ? -10 : e.func === :Type && ctx_is(e, "parameter") ? -20 : -30) +
+                          (e.got === WPARAMS[j] ? -1 : e.got === WPARAMS[k] ? -2 : 0) :
+        e isa ErrorException && msg_has(e, "closed-world limit") ? -70 : -90
+    end
+end
+function wide_tuple(i::Int, j::Int)
+    T, U = typeof(WIDE[i]), typeof(WIDE[j])
+    V = Tuple{T,U,T,U,T,U,T,U,T,U,T,U,T,U,T,U,T,U,T,U}
+    I, S = Int, String
+    return V === Tuple{I,S,I,S,I,S,I,S,I,S,I,S,I,S,I,S,I,S,I,S} ? 1 : V === NTuple{20,Int} ? 2 : 0
+end
+
 # isdefined and reading of fields constructors may leave out, of types laid out otherwise here
 # than natively: a tuple with a union element (natively a pointer, inline here), `Union{}`
 # (never assigned), a large isbits tuple (an object here, natively inline: always defined)
@@ -270,6 +298,19 @@ end
     @wtest RT.toomany_caught(1)
     for i in 1:2
         @wtest RT.toomany2_caught(i)
+    end
+    # more than 16 parameters
+    for (i, j, k) in ((1, 1, 2), (2, 2, 3), (1, 2, 1), (1, 5, 1), (1, 3, 2), (1, 1, 4), (1, 4, 4))
+        @wtest RT.wide_caught(i, j, k)
+    end
+    @wtest RT.wide_tuple(1, 2)
+    @wtest RT.wide_tuple(1, 1)
+    @test has_apply_type(wcompile(RT.wide_caught, (Int, Int, Int)), RT.Wide, 18)
+    @test has_apply_type(wcompile(RT.wide_tuple, (Int, Int)), Tuple, 20)
+    let c = wcompile(RT.wide_caught, (Int, Int, Int))   # (natively 0: a type the code does not name)
+        r = wasm_run(c, "wide_caught", 2, 1, 1; rettype=Int)
+        @test r == -70 || (r isa Tuple && r[1] === :trap)
+        @test occursin("closed-world limit", LAST_OUTPUT[])
     end
     for i in 1:3
         @wtest RT.uh_union(i)

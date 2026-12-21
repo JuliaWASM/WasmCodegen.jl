@@ -618,24 +618,24 @@ within_typevar(@nospecialize(p), @nospecialize(lb), @nospecialize(ub)) =
     $(Expr(:new, TypeError, :func, :context, :(Base.inferencebarrier(expected)), :got))
 
 # the checks of `jl_f_apply_type(W, ps...)`: that each parameter may be one, in order
-function apply_type_valid_body(@nospecialize(W), ps)
-    body = Expr(:block)
+function apply_type_valid(ps::Tuple, tuple::Bool)
     n = length(ps)
-    for (i, p) in enumerate(ps)
-        if W === Tuple
-            push!(body.args, :(if $p isa Core.TypeofVararg
-                                   $(i == n ? :(throw_apply_type_vararg()) : :(throw(TypeError(:Tuple, "non-final parameter", Type, $p))))
-                               elseif !valid_type_param($p)
-                                   throw(TypeError(:Tuple, "parameter", Type, $p))
-                               end))
-        else
-            push!(body.args, :(valid_type_param($p) ||
-                               throw(TypeError(:Type, "parameter", $p isa Number ? Int : Type, $p))))
+    for i in 1:n
+        p = ps[i]
+        if tuple && p isa Core.TypeofVararg
+            i == n && throw_apply_type_vararg()
+            throw(TypeError(:Tuple, "non-final parameter", Type, p))
+        elseif !valid_type_param(p)
+            tuple && throw(TypeError(:Tuple, "parameter", Type, p))
+            throw(TypeError(:Type, "parameter", p isa Number ? Int : Type, p))
         end
     end
-    push!(body.args, :(return nothing))
-    return body
+    return nothing
 end
+apply_type_nobottom(ps::Tuple) =
+    for i in 1:length(ps)
+        ps[i] === Union{} && error("Tuple field type cannot be Union{}")
+    end
 
 """
     apply_type_bounds(W, n) -> Vector{Tuple{Int,Symbol,TypeVar}}
@@ -686,60 +686,36 @@ end
 # of `Tuple`, then `inst_datatype_inner`'s of a `Union{}` element; of more parameters than `W`
 # has variables, `jl_apply_type`'s error once past them (no bound of theirs is checked natively:
 # a wrapper's are left to `check_datatype_parameters`, which is not reached)
-function apply_type_check_body(@nospecialize(W), ps)
-    body = apply_type_valid_body(W, ps)
-    pop!(body.args)
-    if W === Tuple
-        for p in ps
-            push!(body.args, :($p === Union{} && error("Tuple field type cannot be Union{}")))
-        end
-        push!(body.args, :(return nothing))
-        return body
-    end
+function apply_type_check_body(@nospecialize(W))
+    W === Tuple && return :(apply_type_valid(ps, true); apply_type_nobottom(ps); return nothing)
+    body = :(apply_type_valid(ps, false); n = length(ps))
     U = Base.unwrap_unionall(W)
     vars = TypeVar[]
     w = W
     while w isa UnionAll
         push!(vars, w.var); w = w.body
     end
-    if length(ps) > length(vars)
-        # (natively the loop of `jl_apply_type`: each variable's bound as it instantiates)
-        for (i, f, v) in apply_type_bounds(W, length(vars))
-            v === vars[i] || continue
-            p = ps[i]
-            push!(body.args, :(within_typevar($p, $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
-                               throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), $p))))
-        end
-        push!(body.args, :(error($(string("too many parameters for type ", U isa DataType ? String(U.name.name) : "")))))
-        return body
-    end
-    for (i, f, v) in apply_type_bounds(W, length(ps))
-        p = ps[i]
-        push!(body.args, :(within_typevar($p, $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
-                           throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), $p))))
-    end
-    push!(body.args, :(return nothing))
+    k = length(vars)
+    bound(i, f, v) = :(within_typevar(ps[$i], $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
+                       throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), ps[$i])))
+    bounds = apply_type_bounds(W, k)
+    # (natively the loop of `jl_apply_type`: each variable's bound as it instantiates)
+    many = Expr(:block, (bound(i, f, v) for (i, f, v) in bounds if v === vars[i])...,
+                :(error($(string("too many parameters for type ", U isa DataType ? String(U.name.name) : "")))))
+    push!(body.args, :(n > $k && $many), (bound(i, f, v) for (i, f, v) in bounds)..., :(return nothing))
     return body
 end
 
-"The most parameters `Core.apply_type` of parameters known only at run time is compiled for."
-const MAX_APPLY_PARAMS = 16
-
 """
-    apply_type_check(Val(W), ps...)
+    apply_type_check(Val(W), ps)
 
-The errors of `Core.apply_type(W, ps...)` natively: of parameters that may not be ones, and
-outside the bounds of `W`'s variables (`apply_type_bounds`); else `nothing`. Compiled for each
-`W` the module applies at run time (`emit_apply_type!`), and called where the parameters are
-not those of one of the module's instantiations, before the closed world's error.
+The errors of `Core.apply_type(W, ps...)` natively, of the parameters `ps` (as many as `W` has
+variables, or more): of ones that may not be parameters, and outside the bounds of `W`'s
+variables (`apply_type_bounds`); else `nothing`. Compiled for each `W` the module applies at run
+time (`emit_apply_type!`), and called where the parameters are not those of one of the module's
+instantiations, before the closed world's error.
 """
-function apply_type_check end
-for n in 0:MAX_APPLY_PARAMS
-    ps = Tuple(Symbol(:p, i) for i in 1:n)
-    @eval @generated function apply_type_check(::Val{W}, $(ps...)) where {W}
-        return apply_type_check_body(W, $ps)
-    end
-end
+@generated apply_type_check(::Val{W}, ps::Tuple) where {W} = apply_type_check_body(W)
 
 # the number of fields of every value of the tuple type `T`; nothing where it is not one
 # number (`fieldcount` has none for a `Vararg` of a known length that a UnionAll keeps,
