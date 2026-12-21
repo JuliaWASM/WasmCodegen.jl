@@ -184,8 +184,12 @@ to a fixpoint of the image's objects, so a type's value is one object, though `f
 new one on each call (`Runtime.type_hash`: natively, in a session of patches, any task's
 `hash(::Type)` calls it, so it keeps no cache of its own).
 """
-map_value!(cgm::CGModule, @nospecialize(f), @nospecialize(T)) =
-    get!(() -> map_call(cgm, f, T), get!(() -> IdDict{Any,Any}(), cgm.helpers, (:map_values, f))::IdDict{Any,Any}, T)
+function map_value!(cgm::CGModule, @nospecialize(f), @nospecialize(T))
+    # (`fieldtype`'s of the types its sites may ask it of: their field types are the module's)
+    f === Runtime.field_types && !any(B -> T isa B, get(cgm.helpers, :fieldtype_bounds, ())) &&
+        return Runtime.NO_FIELD_TYPES
+    return get!(() -> map_call(cgm, f, T), get!(() -> IdDict{Any,Any}(), cgm.helpers, (:map_values, f))::IdDict{Any,Any}, T)
+end
 
 # (`Runtime.typeinfo_implicit` is Base's, which has the methods of the program: called in the
 # program's world, which the code generator's does not follow)
@@ -206,6 +210,21 @@ function emit_map_type!(fc::FnCtx, @nospecialize(f), t::CGVal)
     push_val!(fc, convert_repr(fc, t, Any))
     call!(fc.b, h)
     return pop_val!(fc, Any)
+end
+
+"""
+    emit_fieldtype_rt!(fc, T, f, typ) -> CGVal
+
+`fieldtype(T, f)` of a type `T`, or a field `f`, known only at run time: `Runtime.type_fieldtype`,
+from a table of the field types of the module's types that some site's `T` may be by
+inference (of others, none: they would add the types of every field of the module's types).
+"""
+function emit_fieldtype_rt!(fc::FnCtx, T::CGVal, f::CGVal, @nospecialize(typ))
+    bounds = get!(() -> Any[], fc.cgm.helpers, :fieldtype_bounds)::Vector{Any}
+    B = isconstant(T) && constant_value(T) isa Type ? Type{constant_value(T)} : T.typ
+    any(b -> b === B, bounds) || push!(bounds, B)
+    r = call_runtime!(fc, Runtime.type_fieldtype, CGVal[convert_repr(fc, T, Any), convert_repr(fc, f, Any)])
+    return convert_repr(fc, r, typ)
 end
 
 """

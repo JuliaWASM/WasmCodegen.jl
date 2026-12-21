@@ -685,6 +685,9 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
            args[2] isa CGVal && (args[2].typ === Symbol || args[2].typ === Int || bad_field_index(args[2].typ))
         bad_field_index(args[2].typ) && return field_index_error!(fc, :fieldtype, args[2])
         return fieldtype_dynamic!(fc, constant_value(args[1]), args[2], typ)
+    elseif f === Core.fieldtype && all(a -> a isa CGVal, args) &&
+           (length(args) == 2 || (length(args) == 3 && args[3].typ === Bool))
+        return emit_fieldtype_rt!(fc, args[1], args[2], typ)
     elseif f === Core.apply_type
         all(a -> a isa CGVal && isconstant(a), args) &&
             return const_value(fc, Core.apply_type(map(constant_value, args)...))
