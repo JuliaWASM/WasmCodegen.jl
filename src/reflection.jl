@@ -646,15 +646,18 @@ the field by the value's type at run time. Here the module's case for the type o
 Generated when the module's types are known (`finish_getfield_any!`). The cases are the
 program's code, with their unsupported constructs, once a program function needs the helper
 (`promote_getfield_any_cases!`); before, those of the optional functions needing it.
+
+Of a name or index known only at run time, `f` is its type, `Symbol` or `Int`, and the function
+is `(x::\$JlValue, i) -> \$JlValue` (the cases `Runtime.getfield_at`).
 """
-function getfield_any_func!(cgm::CGModule, @nospecialize(T), f::Union{Symbol,Int})
+function getfield_any_func!(cgm::CGModule, @nospecialize(T), f::Union{Symbol,Int,Type{Symbol},Type{Int}})
     ks = get!(() -> Any[], cgm.helpers, :getfield_any)::Vector{Any}
     any(k -> k[1] === T && k[2] === f, ks) || push!(ks, (T, f))
     note_case_owner!(cgm, (:getfield_any_owners, T, f))
     return get!(cgm.helpers, (:getfield_any, T, f)) do
         jl = jlvalue_ref(cgm.types)
-        add_func!(cgm.mod, helper_name(cgm, string("getfield_any_", typename_str(T), "_", f)),
-                  ValType[jl], ValType[jl])
+        params = f isa Type ? ValType[jl, only(layout(cgm.types, f).leaves).type] : ValType[jl]
+        add_func!(cgm.mod, helper_name(cgm, string("getfield_any_", typename_str(T), "_", f)), params, ValType[jl])
     end::Func
 end
 
@@ -671,7 +674,8 @@ function add_getfield_any_cases!(cgm::CGModule)
             # (an object of a kind, as `DataType`, may be a `Type{X}` without the kind being one;
             # an object of `Tuple` is a tuple whose concrete type the module does not have)
             ((S isa DataType && isconcretetype(S)) || S === Tuple) && typeintersect(S, T) !== Union{} || continue
-            cases[id] = runtime_function!(cgm, Runtime.getfield_as, (Any, Val{S}, Val{f}))
+            cases[id] = f isa Type ? runtime_function!(cgm, Runtime.getfield_at, (Any, f, Val{S})) :
+                                     runtime_function!(cgm, Runtime.getfield_as, (Any, Val{S}, Val{f}))
             n += 1
         end
     end
@@ -727,7 +731,9 @@ function finish_getfield_any!(cgm::CGModule)
         for id in sort!(collect(keys(cases)))
             emit!(b, :local_get, tid); emit!(b, :i32_const, id); emit!(b, :i32_eq)
             if!(b)
-            emit!(b, :local_get, 0); call!(b, cases[id].func)
+            emit!(b, :local_get, 0)
+            f isa Type && emit!(b, :local_get, 1)
+            call!(b, cases[id].func)
             # (a case that always throws returns nothing)
             isempty(cases[id].func.results) ? unreachable!(b) : return!(b)
             end!(b)
