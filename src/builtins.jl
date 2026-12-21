@@ -238,11 +238,12 @@ getfield_by_type(@nospecialize(T)) =
 
 The field `f` (a constant name or index) of the value `x`, whose type is not concrete
 (`getfield_by_type`), of the inferred type `typ`: the module's case for the type of `x` at run
-time (`getfield_any_func!`), as natively the `getfield` builtin, with its errors.
+time (`getfield_any_func!`), as natively the `getfield` builtin, with its errors. (Or what
+the runtime function `f` gives of `x`, by its type.)
 """
 function get_field_any!(fc::FnCtx, x::CGVal, @nospecialize(f), @nospecialize(typ))
     # (natively another index is a TypeError: `getfield` takes an `Int` or a `Symbol`)
-    (f isa Symbol || f isa Int) || unsupported("a field index of type ", typeof(f))
+    (f isa Symbol || f isa Int || f isa Function) || unsupported("a field index of type ", typeof(f))
     h = getfield_any_func!(fc.cgm, x.typ, f)
     push_val!(fc, convert_repr(fc, x, Any))
     call!(fc.b, h)
@@ -1813,7 +1814,8 @@ end
     emit_apply_iterate!(fc, args, typ) -> CGVal
 
 `Core._apply_iterate(iterate, f, xs...)`, the call of `f` with the elements of the `xs`
-(splatting). Supported for `f = Core.tuple` (building a tuple) with tuples and vectors.
+(splatting). Supported for `f = Core.tuple` (building a tuple) with the containers whose
+elements the builtin reads itself, without dispatch (`Runtime.SplatContainer`).
 """
 function emit_apply_iterate!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
     f = args[2]::CGVal
@@ -1828,15 +1830,15 @@ function emit_apply_iterate!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
         end
         return make_tuple(fc, typ, elems)
     end
-    # a tuple of unknown length, from one vector
+    # a tuple of unknown length, from one vector whose elements are stored as the tuple's (a
+    # copy of its array); of any others, their elements as objects
     l = layout(fc, typ)
-    (length(xs) == 1 && l.kind === Boxed && l.elements !== nothing) ||
-        unsupported("splatting ", join([diagnostic_string(x.typ) for x in xs], ", "), " into a tuple")
     v = xs[1]
     V = v.typ
-    (V isa DataType && V <: Array && ndims(V) == 1 && eltype(V) <: l.elements.elem.T &&
+    (length(xs) == 1 && l.kind === Boxed && l.elements !== nothing &&
+     V isa DataType && V <: Array && ndims(V) == 1 && eltype(V) <: l.elements.elem.T &&
      memory_layout(fc.cgm.types, eltype(V)).array == l.elements.array) ||
-        unsupported("splatting a ", V, " into a tuple")
+        return convert_repr(fc, splat_tuple!(fc, xs, "a tuple"), typ)
     ml = l.elements::MemoryLayout
     # copy the elements: a new array of the vector's length, from its first element
     ref = get_field(fc, v, 1)
@@ -1887,6 +1889,36 @@ function emit_apply_iterate!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
     emit!(fc.b, :local_get, arr)
     emit!(fc.b, :struct_new, l.wtype)
     return pop_val!(fc, typ)
+end
+
+"""
+    splat_tuple!(fc, xs, what) -> CGVal
+
+The elements of the containers `xs`, in order, as a `Tuple` (an array of objects): what
+`Core._apply_iterate` calls its function with (`what`, for the error of a container whose
+elements it gets by calls of `iterate`). The elements of a value whose type is not concrete
+are those of its type at run time (`Runtime.splat_args_as`, the module's case of it), as
+natively.
+"""
+function splat_tuple!(fc::FnCtx, xs::Vector{CGVal}, what::String)
+    for x in xs
+        x.typ <: Runtime.SplatContainer || unsupported("splatting a ", x.typ, " into ", what)
+    end
+    M = Memory{Any}
+    m = nothing
+    for x in xs
+        e = getfield_by_type(x.typ) ? get_field_any!(fc, x, Runtime.splat_args_as, M) :
+                                      call_runtime!(fc, Runtime.splat_args, CGVal[x])
+        e.kind === Bottom && return e
+        m = m === nothing ? e : call_runtime!(fc, Runtime.splat_args_concat, CGVal[m, e])
+    end
+    # (the memory is this call's own: its array is the tuple's)
+    l = layout(fc, Tuple)
+    emit!(fc.b, :i32_const, typeid!(fc.cgm.types, Tuple))
+    emit!(fc.b, :i32_const, 0)
+    push_memory_array!(fc, m)
+    emit!(fc.b, :struct_new, l.wtype)
+    return pop_val!(fc, Tuple)
 end
 
 """

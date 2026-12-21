@@ -530,7 +530,11 @@ native code does.
   that type (with the native `FieldError`, `BoundsError` and `UndefRefError`), chosen by the
   value's type id. A case that cannot be compiled is an error of the program there, but for a
   value of type `Any`, those of the runtime's own objects (types, modules, methods), which
-  trap (natively the field, or a module's global). The conversions of tuples of unknown length to and from
+  trap (natively the field, or a module's global). Splatting into a tuple
+  (`Core._apply_iterate(iterate, tuple, xs...)`) reads the elements of the containers the
+  builtin reads itself (`SimpleVector`, `GenericMemory`, `Array`, `Tuple`, `NamedTuple`:
+  `Runtime.splat_args`), of one whose type is not concrete by its type's case, as `getfield`;
+  of any other container it calls `iterate`, a dynamic call (unsupported). The conversions of tuples of unknown length to and from
   objects (section 4) are helpers of the same kind: per concrete tuple type of the
   module, a test of the elements and the conversion, compiled with the code. A tuple whose
   concrete type the module does not have (no code names it) is an object of `Tuple`, its

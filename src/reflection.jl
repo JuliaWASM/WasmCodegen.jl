@@ -646,8 +646,11 @@ the field by the value's type at run time. Here the module's case for the type o
 Generated when the module's types are known (`finish_getfield_any!`). The cases are the
 program's code, with their unsupported constructs, once a program function needs the helper
 (`promote_getfield_any_cases!`); before, those of the optional functions needing it.
+
+Of another builtin that goes by the type of a value, `f` is the runtime function of its cases,
+`f(x, Val(S))` (`Runtime.splat_args_as`).
 """
-function getfield_any_func!(cgm::CGModule, @nospecialize(T), f::Union{Symbol,Int})
+function getfield_any_func!(cgm::CGModule, @nospecialize(T), f::Union{Symbol,Int,Function})
     ks = get!(() -> Any[], cgm.helpers, :getfield_any)::Vector{Any}
     any(k -> k[1] === T && k[2] === f, ks) || push!(ks, (T, f))
     note_case_owner!(cgm, (:getfield_any_owners, T, f))
@@ -671,7 +674,8 @@ function add_getfield_any_cases!(cgm::CGModule)
             # (an object of a kind, as `DataType`, may be a `Type{X}` without the kind being one;
             # an object of `Tuple` is a tuple whose concrete type the module does not have)
             ((S isa DataType && isconcretetype(S)) || S === Tuple) && typeintersect(S, T) !== Union{} || continue
-            cases[id] = runtime_function!(cgm, Runtime.getfield_as, (Any, Val{S}, Val{f}))
+            cases[id] = f isa Function ? runtime_function!(cgm, f, (Any, Val{S})) :
+                                         runtime_function!(cgm, Runtime.getfield_as, (Any, Val{S}, Val{f}))
             n += 1
         end
     end
