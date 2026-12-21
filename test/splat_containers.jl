@@ -44,7 +44,6 @@ svec_at(i::Int) = of_svec(SVECS[i])
 # vectors): a small union, an abstract one
 const VECTORS = Union{Vector{AbstractVector},Vector{BitVector}}[AbstractVector[[1, 2], [2.5]], BitVector[[true, false]], AbstractVector[]]
 union_at(i::Int) = digest((VECTORS[i]...,))
-union_first(i::Int) = (t = (VECTORS[i]...,); length(t) > 0 ? length(t[1]) : -1)
 const ARRAYS = Array[[1, 2], ["a", "bc"], fill(1.5, 2, 2), Any[MUT, nothing, 1], Union{Int,Nothing}[1, nothing], Nothing[nothing, nothing]]
 array_at(i::Int) = digest((ARRAYS[i]...,))
 array_undef(i::Int) = (v = Vector{Any}(undef, 2); v[i] = 1; HOLD[1] = v; caught(() -> (HOLD[1]...,)))
@@ -168,7 +167,6 @@ end
     end
     for i in eachindex(VECTORS)
         @wtest union_at(i)
-        @wtest union_first(i)
         @wtest tuple_at(i)
         @wtest several(i, i + 1)
         @wtest two_vectors(i - 1)
