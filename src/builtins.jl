@@ -1838,7 +1838,7 @@ function emit_apply_iterate!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
     (length(xs) == 1 && l.kind === Boxed && l.elements !== nothing &&
      V isa DataType && V <: Array && ndims(V) == 1 && eltype(V) <: l.elements.elem.T &&
      memory_layout(fc.cgm.types, eltype(V)).array == l.elements.array) ||
-        return convert_repr(fc, splat_tuple!(fc, xs, "a tuple"), typ)
+        return convert_repr(fc, memory_tuple!(fc, splat_memory!(fc, xs, "a tuple")), typ)
     ml = l.elements::MemoryLayout
     # copy the elements: a new array of the vector's length, from its first element
     ref = get_field(fc, v, 1)
@@ -1892,15 +1892,15 @@ function emit_apply_iterate!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
 end
 
 """
-    splat_tuple!(fc, xs, what) -> CGVal
+    splat_memory!(fc, xs, what) -> CGVal
 
-The elements of the containers `xs`, in order, as a `Tuple` (an array of objects): what
+The elements of the containers `xs`, in order, as a new `Memory{Any}`: what
 `Core._apply_iterate` calls its function with (`what`, for the error of a container whose
 elements it gets by calls of `iterate`). The elements of a value whose type is not concrete
 are those of its type at run time (`Runtime.splat_args_as`, the module's case of it), as
 natively.
 """
-function splat_tuple!(fc::FnCtx, xs::Vector{CGVal}, what::String)
+function splat_memory!(fc::FnCtx, xs::Vector{CGVal}, what::String)
     for x in xs
         x.typ <: Runtime.SplatContainer || unsupported("splatting a ", x.typ, " into ", what)
     end
@@ -1912,7 +1912,12 @@ function splat_tuple!(fc::FnCtx, xs::Vector{CGVal}, what::String)
         e.kind === Bottom && return e
         m = m === nothing ? e : call_runtime!(fc, Runtime.splat_args_concat, CGVal[m, e])
     end
-    # (the memory is this call's own: its array is the tuple's)
+    return m
+end
+
+"The elements of `m`, a `Memory{Any}` nothing else has, as a `Tuple` (an array of objects: `m`'s)."
+function memory_tuple!(fc::FnCtx, m::CGVal)
+    m.kind === Bottom && return m
     l = layout(fc, Tuple)
     emit!(fc.b, :i32_const, typeid!(fc.cgm.types, Tuple))
     emit!(fc.b, :i32_const, 0)

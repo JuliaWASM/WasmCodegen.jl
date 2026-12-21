@@ -575,6 +575,17 @@ the number of parameters (`Tuple{Int, Vararg{Int,2}}` is `Tuple{Int,Int,Int}`): 
     error(msg)
 end
 
+"""
+The error of `Core.apply_type(W, ps...)` of fewer parameters than `W` has variables, their
+number known only at run time (`emit_splat_apply_type!`): natively a `UnionAll`, not supported.
+"""
+@noinline function throw_apply_type_partial()
+    msg = string("WasmCodegen: Core.apply_type of fewer parameters than the type has variables, ",
+                 "their number known only at run time, is not supported (it makes a UnionAll)")
+    Core.println(Core.stderr, msg)
+    error(msg)
+end
+
 ## the errors of `Core.apply_type` of parameters known only at run time (`jl_f_apply_type`,
 ## `jl_apply_type`, `check_datatype_parameters`): checked where the parameters are not those of
 ## one of the module's instantiations, before the closed world's error (see `reflection.jl`)
@@ -696,21 +707,21 @@ function apply_type_check_body(@nospecialize(W))
         push!(vars, w.var); w = w.body
     end
     k = length(vars)
-    bound(i, f, v) = :(within_typevar(ps[$i], $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
+    bound(i, f, v) = :(n < $i || within_typevar(ps[$i], $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
                        throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), ps[$i])))
     bounds = apply_type_bounds(W, k)
     # (natively the loop of `jl_apply_type`: each variable's bound as it instantiates)
     many = Expr(:block, (bound(i, f, v) for (i, f, v) in bounds if v === vars[i])...,
                 :(error($(string("too many parameters for type ", U isa DataType ? String(U.name.name) : "")))))
-    push!(body.args, :(n > $k && $many), (bound(i, f, v) for (i, f, v) in bounds)..., :(return nothing))
+    push!(body.args, :(n > $k && $many), (bound(i, f, v) for (i, f, v) in bounds)...,
+          :(n < $k && throw_apply_type_partial()), :(return nothing))
     return body
 end
 
 """
     apply_type_check(Val(W), ps)
 
-The errors of `Core.apply_type(W, ps...)` natively, of the parameters `ps` (as many as `W` has
-variables, or more): of ones that may not be parameters, and outside the bounds of `W`'s
+The errors of `Core.apply_type(W, ps...)` natively, of the parameters `ps`: of ones that may not be parameters, and outside the bounds of `W`'s
 variables (`apply_type_bounds`); else `nothing`. Compiled for each `W` the module applies at run
 time (`emit_apply_type!`), and called where the parameters are not those of one of the module's
 instantiations, before the closed world's error.
@@ -818,6 +829,15 @@ end
         m[i] = getfield(x, i)
     end
     return m
+end
+"The elements of `m` but the first (new)."
+@noinline function splat_args_rest(m::Memory{Any})
+    n = length(m) - 1
+    r = Memory{Any}(undef, n)
+    for i in 1:n
+        r[i] = m[i+1]
+    end
+    return r
 end
 "`splat_args` of `x`, an `S`: the case of `S` for an `x` whose type is not concrete (as `getfield_as`)."
 splat_args_as(@nospecialize(x), ::Val{S}) where {S} = Base.inferencebarrier(splat_args(x::S))
