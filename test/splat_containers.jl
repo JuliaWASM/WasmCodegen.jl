@@ -24,7 +24,7 @@ caught(f::F) where {F} = try digest(f()) catch e; e isa UndefRefError ? (-1, 0) 
 
 # one Memory{Any} (as `Base.merge_fallback` builds the fields of its result), with an element
 # never stored: an UndefRefError
-function memory(n::Int, k::Int)
+function memory_any(n::Int, k::Int)
     m = Memory{Any}(undef, n)
     for i in 1:n
         i == k || (m[i] = isodd(i) ? i : i == 2 ? "ab" : MUT)
@@ -62,7 +62,8 @@ two_vectors(n::Int) = digest(two(collect(1:n), collect(1:2n)))
 # (of the first undefined one, no element of a later one read)
 two_undef(n::Int) = (a = Vector{Any}(undef, n); caught(() -> (1, a..., ARRAYS[1]...)))
 # its type: the concrete one of the elements, as natively
-type_of(i::Int) = (t = (FEW[i]...,); (typeof(t) === Tuple{Int,Int,Int}, typeof(t) === Tuple{Int,String}, t === (4, "abc")))
+type_of(i::Int) = (t = (FEW[i]...,); (typeof(t) === Tuple{Int,Int,Int}, typeof(t) === Tuple{Int,String},
+                                      typeof(t) === Tuple{String,Float64}, t === (4, "abc")))
 
 # unsupported: a container whose elements are `iterate`d, a call natively dispatched
 const ITERS = Any[1:2, [1]]
@@ -156,7 +157,7 @@ end
 
 @testset "splatting containers of unknown length into a tuple" begin
     for (n, k) in ((0, 0), (1, 0), (5, 0), (5, 3), (3, 1))
-        @wtest memory(n, k)
+        @wtest memory_any(n, k)
     end
     @wtest memory_copied(2)
     @wtest typed_memory(3)
@@ -172,6 +173,11 @@ end
         @wtest two_vectors(i - 1)
         @wtest two_undef(i - 1)
         @wtest type_of(i)
+    end
+    # (of elements whose tuple type the module does not have, `typeof` is the closed world's error)
+    let got = wasm_run(wcompile(type_of, (Int,)), "type_of", 4; rettype=NTuple{4,Bool})
+        @test got isa Tuple && got[1] === :trap
+        @test occursin("typeof of a tuple whose concrete type the module does not have", LAST_OUTPUT[])
     end
     for i in eachindex(ARRAYS)
         @wtest array_at(i)
