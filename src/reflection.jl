@@ -1107,7 +1107,7 @@ function emit_apply_type!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
         unsupported("apply_type of types not known at compile time")
     W = constant_value(args[1])
     n = length(args) - 1
-    n <= Runtime.MAX_APPLY_PARAMS ||
+    n <= MAX_FUNCTION_PARAMS ||   # (of the helper; a module with more does not validate)
         unsupported("apply_type of types not known at compile time, of ", n, " parameters")
     k = apply_type_shape(W, n)
     # (a `Vararg` parameter of a tuple type changes its number of parameters: not supported;
@@ -1124,11 +1124,12 @@ function emit_apply_type!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
         msg = string("WasmCodegen: closed-world limit: Core.apply_type(", limited_sprint(print, W), ", …) of these parameters ",
                      "is a valid type that was not compiled into this module (types are not made at run ",
                      "time: the module has the types its code names)")
-        # (the native errors of parameters that may not be ones, or outside the bounds)
-        argtypes = (Val{W}, ntuple(_ -> Any, n)...)
+        # (the native errors of parameters that may not be ones, or outside the bounds, of the
+        # parameters as an object of `Tuple`)
+        typeid!(cgm.types, Tuple)
         (; func=f, k, msg=object_global!(cgm.image, msg),
            throw=runtime_function!(cgm, Runtime.throw_apply_type_unknown, (String,)),
-           check=runtime_function!(cgm, Runtime.apply_type_check, argtypes),
+           check=runtime_function!(cgm, Runtime.apply_type_check, (Val{W}, Tuple)),
            cands=IdDict{Any,Vector{Any}}())
     end
     # (the types inference says it gives are the module's, as types code names are)
@@ -1211,8 +1212,6 @@ function finish_apply_type!(cgm::CGModule)
         (k isa Tuple && length(k) == 3 && k[1] === :apply_type) || continue
         W, n = k[2], k[3]
         b = Builder(cgm.mod, h.func)
-        call_check(c::FuncInfo) = (for i in 1:n; emit!(b, :local_get, i - 1); end;
-                                   call!(b, c.func); foreach(_ -> emit!(b, :drop), c.func.results))
         for T in sort!(collect(keys(h.cands)); by=T -> typeid!(ts, T))
             P = h.cands[T]
             for (i, p) in enumerate(P)
@@ -1244,8 +1243,17 @@ function finish_apply_type!(cgm::CGModule)
             n == 0 && emit!(b, :i32_const, 1)
             if!(b); emit!(b, :global_get, object_global!(img, T)); return!(b); end!(b)
         end
-        # (not one of the module's: natively a TypeError if not a valid application)
-        call_check(h.check)
+        # (not one of the module's: natively a TypeError if not a valid application; the check
+        # takes the parameters as an object of `Tuple`)
+        lT = layout(ts, Tuple)
+        emit!(b, :i32_const, typeid!(ts, Tuple)); emit!(b, :i32_const, 0)
+        for i in 1:n
+            emit!(b, :local_get, i - 1)
+        end
+        emit!(b, :array_new_fixed, (lT.elements::MemoryLayout).array, n)
+        emit!(b, :struct_new, lT.wtype)
+        call!(b, h.check.func)
+        foreach(_ -> emit!(b, :drop), h.check.func.results)
         emit!(b, :global_get, h.msg)
         call!(b, h.throw.func)
         unreachable!(b)

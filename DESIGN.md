@@ -566,7 +566,8 @@ native code does.
   recovered parameter list per type is a complete inverse (no parameter erased, so a type
   the module has is never reported missing): `Tuple`, and a `UnionAll` each of whose type
   variables is a parameter of the type it makes and nowhere else in it (`Val`, `Vector`,
-  `Dict`, a closure's type), with at most 16 parameters. Refused when compiling: an alias
+  `Dict`, a closure's type), of any number of parameters (as many as a Wasm function may
+  have). Refused when compiling: an alias
   that may erase or normalize parameters away (`NTuple{0,T}` is `Tuple{}` for every `T`),
   `Type`, a partial application (a `UnionAll` made at run time), a wrapper not known at
   compile time, and a parameter of a tuple type inference says is a `Vararg` (it changes the
