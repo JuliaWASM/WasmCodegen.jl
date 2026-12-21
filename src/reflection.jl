@@ -646,8 +646,11 @@ the field by the value's type at run time. Here the module's case for the type o
 Generated when the module's types are known (`finish_getfield_any!`). The cases are the
 program's code, with their unsupported constructs, once a program function needs the helper
 (`promote_getfield_any_cases!`); before, those of the optional functions needing it.
+
+Of another builtin that goes by the type of a value, `f` is the runtime function of its cases,
+`f(x, Val(S))` (`Runtime.splat_args_as`).
 """
-function getfield_any_func!(cgm::CGModule, @nospecialize(T), f::Union{Symbol,Int})
+function getfield_any_func!(cgm::CGModule, @nospecialize(T), f::Union{Symbol,Int,Function})
     ks = get!(() -> Any[], cgm.helpers, :getfield_any)::Vector{Any}
     any(k -> k[1] === T && k[2] === f, ks) || push!(ks, (T, f))
     note_case_owner!(cgm, (:getfield_any_owners, T, f))
@@ -671,7 +674,8 @@ function add_getfield_any_cases!(cgm::CGModule)
             # (an object of a kind, as `DataType`, may be a `Type{X}` without the kind being one;
             # an object of `Tuple` is a tuple whose concrete type the module does not have)
             ((S isa DataType && isconcretetype(S)) || S === Tuple) && typeintersect(S, T) !== Union{} || continue
-            cases[id] = runtime_function!(cgm, Runtime.getfield_as, (Any, Val{S}, Val{f}))
+            cases[id] = f isa Function ? runtime_function!(cgm, f, (Any, Val{S})) :
+                                         runtime_function!(cgm, Runtime.getfield_as, (Any, Val{S}, Val{f}))
             n += 1
         end
     end
@@ -1107,36 +1111,15 @@ function emit_apply_type!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
         unsupported("apply_type of types not known at compile time")
     W = constant_value(args[1])
     n = length(args) - 1
-    n <= Runtime.MAX_APPLY_PARAMS ||
+    n <= MAX_FUNCTION_PARAMS ||   # (of the helper; a module with more does not validate)
         unsupported("apply_type of types not known at compile time, of ", n, " parameters")
-    k = apply_type_shape(W, n)
     # (a `Vararg` parameter of a tuple type changes its number of parameters: not supported;
     # one inference cannot rule out is an error at run time that says so, `apply_type_check`)
     if W === Tuple && any(a -> a.typ !== Union{} && a.typ <: Core.TypeofVararg, args[2:end])
         unsupported("apply_type(Tuple, …) of a Vararg parameter (not supported: it changes the number of parameters)")
     end
-    cgm = fc.cgm
-    h = get!(cgm.helpers, (:apply_type, W, n)) do
-        jl = jlvalue_ref(cgm.types)
-        f = add_func!(cgm.mod, helper_name(cgm, "apply_type_" * typename_str(W)),
-                      ValType[jl for _ in 1:n], ValType[jl])
-        # (`W` printed as far as a diagnostic is: a wrapper of fixed parameters can be large)
-        msg = string("WasmCodegen: closed-world limit: Core.apply_type(", limited_sprint(print, W), ", …) of these parameters ",
-                     "is a valid type that was not compiled into this module (types are not made at run ",
-                     "time: the module has the types its code names)")
-        # (the native errors of parameters that may not be ones, or outside the bounds)
-        argtypes = (Val{W}, ntuple(_ -> Any, n)...)
-        (; func=f, k, msg=object_global!(cgm.image, msg),
-           throw=runtime_function!(cgm, Runtime.throw_apply_type_unknown, (String,)),
-           check=runtime_function!(cgm, Runtime.apply_type_check, argtypes),
-           cands=IdDict{Any,Vector{Any}}())
-    end
-    # (the types inference says it gives are the module's, as types code names are)
-    for S in (typ isa Union ? Base.uniontypes(typ) : Any[typ])
-        S isa DataType && S.name === Type.body.name || continue
-        X = S.parameters[1]
-        X isa DataType && !Base.has_free_typevars(X) && object_global!(cgm.image, X)
-    end
+    h = apply_type_func!(fc.cgm, W, n)
+    add_result_types!(fc.cgm, typ)
     for a in args[2:end]
         push_val!(fc, convert_repr(fc, a, Any))
     end
@@ -1144,11 +1127,125 @@ function emit_apply_type!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
     return convert_repr(fc, pop_val!(fc, Any), typ)
 end
 
+"The helper `jl_apply_type_<W>` of `n` parameters (`emit_apply_type!`)."
+function apply_type_func!(cgm::CGModule, @nospecialize(W), n::Int)
+    k = apply_type_shape(W, n)
+    errors = apply_type_errors!(cgm, W)
+    return get!(cgm.helpers, (:apply_type, W, n)) do
+        jl = jlvalue_ref(cgm.types)
+        f = add_func!(cgm.mod, helper_name(cgm, "apply_type_" * typename_str(W)),
+                      ValType[jl for _ in 1:n], ValType[jl])
+        (; func=f, k, errors, cands=IdDict{Any,Vector{Any}}())
+    end
+end
+
+# the errors of `Core.apply_type(W, …)` of parameters that are not those of one of the module's
+# types: the native ones (`check`, of the parameters as an object of `Tuple`), then the closed
+# world's
+apply_type_errors!(cgm::CGModule, @nospecialize(W)) = get!(cgm.helpers, (:apply_type_errors, W)) do
+    # (`W` printed as far as a diagnostic is: a wrapper of fixed parameters can be large)
+    msg = string("WasmCodegen: closed-world limit: Core.apply_type(", limited_sprint(print, W), ", …) of these parameters ",
+                 "is a valid type that was not compiled into this module (types are not made at run ",
+                 "time: the module has the types its code names)")
+    typeid!(cgm.types, Tuple)
+    (; msg=object_global!(cgm.image, msg),
+       throw=runtime_function!(cgm, Runtime.throw_apply_type_unknown, (String,)),
+       check=runtime_function!(cgm, Runtime.apply_type_check, (Val{W}, Tuple)))
+end
+
+# in a helper of `apply_type`: the errors `e` of the parameters on the stack, an object of `Tuple`
+function throw_apply_type!(b::Builder, e)
+    call!(b, e.check.func)
+    foreach(_ -> emit!(b, :drop), e.check.func.results)
+    emit!(b, :global_get, e.msg)
+    call!(b, e.throw.func)
+    unreachable!(b)
+end
+
+# the types inference says an `apply_type` gives, `typ`, are the module's, as types code names are
+function add_result_types!(cgm::CGModule, @nospecialize(typ))
+    for S in (typ isa Union ? Base.uniontypes(typ) : Any[typ])
+        S isa DataType && S.name === Type.body.name || continue
+        X = S.parameters[1]
+        X isa DataType && !Base.has_free_typevars(X) && object_global!(cgm.image, X)
+    end
+end
+
+"""
+    emit_splat_apply_type!(fc, as, xs, typ) -> CGVal
+
+`Core._apply_iterate(iterate, Core.apply_type, xs...)` (`Tuple{v...}`, `Dict{K, v...}`), `as` the
+statement's operands of the containers `xs`: `Core.apply_type` of their elements, of which the
+first, the type applied, must be known (`Core.svec(Tuple)`, as `Tuple{v...}` is lowered). As many
+parameters as the containers have at run time: the helper `jl_apply_type_splat_<W>` calls
+`jl_apply_type_<W>` of that number, one for each the module has types of (`finish_apply_type!`).
+"""
+function emit_splat_apply_type!(fc::FnCtx, as::Vector{Any}, xs::Vector{CGVal}, @nospecialize(typ))
+    if all(x -> x.typ isa DataType && x.typ <: Tuple && !Base.isvatuple(x.typ), xs)
+        return emit_builtin!(fc, Core.apply_type, Any[e for x in xs for e in tuple_elements(fc, x)], typ)
+    end
+    f = first_splatted(fc, as[1], xs[1])
+    f !== nothing && isconstant(f) ||
+        unsupported("splatting into a call of apply_type, of a type not known at compile time")
+    W = constant_value(f)
+    # (of `Tuple`, any number; else as many as `W` has variables, fewer or more an error)
+    W === Tuple || apply_type_shape(W, type_var_count(W))
+    cgm = fc.cgm
+    apply_type_errors!(cgm, W)
+    h = get!(cgm.helpers, (:apply_type_splat, W)) do
+        ts = cgm.types
+        add_func!(cgm.mod, helper_name(cgm, "apply_type_splat_" * typename_str(W)),
+                  ValType[only(layout(ts, Tuple).leaves).type], ValType[jlvalue_ref(ts)])
+    end
+    add_result_types!(cgm, typ)
+    m = splat_memory!(fc, xs, "a call of apply_type")
+    m.kind === Bottom && return m
+    push_val!(fc, memory_tuple!(fc, call_runtime!(fc, Runtime.splat_args_rest, CGVal[m])))
+    call!(fc.b, h)
+    return convert_repr(fc, pop_val!(fc, Any), typ)
+end
+
+# the first element of the container `x` (the operand `a`), where the compiler knows it: of a
+# tuple of known length, a constant, or a `SimpleVector` made by a statement of the code
+function first_splatted(fc::FnCtx, @nospecialize(a), x::CGVal)
+    if isconstant(x)
+        c = constant_value(x)
+        return c isa Union{Tuple,Core.SimpleVector} && length(c) > 0 ? const_value(fc, c[1]) : nothing
+    elseif x.typ isa DataType && x.typ <: Tuple && !Base.isvatuple(x.typ) && fieldcount(x.typ) > 0
+        return tuple_elements(fc, x)[1]
+    end
+    a isa Core.SSAValue || return nothing
+    st = defining_stmt(fc.sci.entry, a.id)
+    st isa Expr && st.head === :call && length(st.args) > 1 || return nothing
+    f = operand(fc, st.args[1])
+    f isa CGVal && isconstant(f) && constant_value(f) === Core.svec || return nothing
+    e = operand(fc, st.args[2])
+    return e isa CGVal ? e : nothing
+end
+
+# the numbers of parameters `jl_apply_type_splat_<W>` has types of: a helper of each
+function add_splat_apply_types!(cgm::CGModule)
+    for key in collect(keys(cgm.helpers))
+        (key isa Tuple && length(key) == 2 && key[1] === :apply_type_splat) || continue
+        W = key[2]
+        if W !== Tuple
+            apply_type_func!(cgm, W, type_var_count(W))
+            continue
+        end
+        for T in copy(cgm.types.typelist)
+            (T isa DataType && T <: Tuple && !Base.isvatuple(T) && length(T.parameters) <= MAX_FUNCTION_PARAMS) || continue
+            n = length(T.parameters)
+            haskey(cgm.helpers, (:apply_type, W, n)) || apply_type_func!(cgm, W, n)
+        end
+    end
+end
+
 # the instantiations of each `W` of `jl_apply_type_<W>` among the module's types, with the
 # objects of them and of their parameters (the number of objects added)
 function add_apply_type_types!(cgm::CGModule)
     img, ts = cgm.image, cgm.types
     m0 = length(img.globals) + length(img.boxes)
+    add_splat_apply_types!(cgm)
     for (k, h) in collect(cgm.helpers)
         (k isa Tuple && length(k) == 3 && k[1] === :apply_type) || continue
         W, n = k[2], k[3]
@@ -1211,8 +1308,6 @@ function finish_apply_type!(cgm::CGModule)
         (k isa Tuple && length(k) == 3 && k[1] === :apply_type) || continue
         W, n = k[2], k[3]
         b = Builder(cgm.mod, h.func)
-        call_check(c::FuncInfo) = (for i in 1:n; emit!(b, :local_get, i - 1); end;
-                                   call!(b, c.func); foreach(_ -> emit!(b, :drop), c.func.results))
         for T in sort!(collect(keys(h.cands)); by=T -> typeid!(ts, T))
             P = h.cands[T]
             for (i, p) in enumerate(P)
@@ -1244,11 +1339,39 @@ function finish_apply_type!(cgm::CGModule)
             n == 0 && emit!(b, :i32_const, 1)
             if!(b); emit!(b, :global_get, object_global!(img, T)); return!(b); end!(b)
         end
-        # (not one of the module's: natively a TypeError if not a valid application)
-        call_check(h.check)
-        emit!(b, :global_get, h.msg)
-        call!(b, h.throw.func)
-        unreachable!(b)
+        # (not one of the module's: natively a TypeError if not a valid application; the check
+        # takes the parameters as an object of `Tuple`)
+        lT = layout(ts, Tuple)
+        emit!(b, :i32_const, typeid!(ts, Tuple)); emit!(b, :i32_const, 0)
+        for i in 1:n
+            emit!(b, :local_get, i - 1)
+        end
+        emit!(b, :array_new_fixed, (lT.elements::MemoryLayout).array, n)
+        emit!(b, :struct_new, lT.wtype)
+        throw_apply_type!(b, h.errors)
+        finish!(b)
+    end
+    # of a number of parameters known only at run time: the helper of that number
+    for (k, f) in cgm.helpers
+        (k isa Tuple && length(k) == 2 && k[1] === :apply_type_splat) || continue
+        W = k[2]
+        lT = layout(ts, Tuple)
+        array = (lT.elements::MemoryLayout).array
+        b = Builder(cgm.mod, f::Func)
+        arr = add_local!(f, RefType(array, true))
+        emit!(b, :local_get, 0); emit!(b, :struct_get, lT.wtype, DATA_FIELD); emit!(b, :local_set, arr)
+        for n in sort!(Int[key[3] for key in keys(cgm.helpers)
+                           if key isa Tuple && length(key) == 3 && key[1] === :apply_type && key[2] === W])
+            emit!(b, :local_get, arr); emit!(b, :array_len); emit!(b, :i32_const, n); emit!(b, :i32_eq)
+            if!(b)
+            for i in 1:n
+                emit!(b, :local_get, arr); emit!(b, :i32_const, i - 1); emit!(b, :array_get, array)
+            end
+            call!(b, cgm.helpers[(:apply_type, W, n)].func); return!(b)
+            end!(b)
+        end
+        emit!(b, :local_get, 0)
+        throw_apply_type!(b, cgm.helpers[(:apply_type_errors, W)])
         finish!(b)
     end
 end

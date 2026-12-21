@@ -530,7 +530,11 @@ native code does.
   that type (with the native `FieldError`, `BoundsError` and `UndefRefError`), chosen by the
   value's type id. A case that cannot be compiled is an error of the program there, but for a
   value of type `Any`, those of the runtime's own objects (types, modules, methods), which
-  trap (natively the field, or a module's global). The conversions of tuples of unknown length to and from
+  trap (natively the field, or a module's global). Splatting into a tuple
+  or `apply_type` (`Core._apply_iterate(iterate, tuple, xs...)`) reads the elements of the containers the
+  builtin reads itself (`SimpleVector`, `GenericMemory`, `Array`, `Tuple`, `NamedTuple`:
+  `Runtime.splat_args`), of one whose type is not concrete by its type's case, as `getfield`;
+  of any other container it calls `iterate`, a dynamic call (unsupported). The conversions of tuples of unknown length to and from
   objects (section 4) are helpers of the same kind: per concrete tuple type of the
   module, a test of the elements and the conversion, compiled with the code. A tuple whose
   concrete type the module does not have (no code names it) is an object of `Tuple`, its
@@ -566,12 +570,16 @@ native code does.
   recovered parameter list per type is a complete inverse (no parameter erased, so a type
   the module has is never reported missing): `Tuple`, and a `UnionAll` each of whose type
   variables is a parameter of the type it makes and nowhere else in it (`Val`, `Vector`,
-  `Dict`, a closure's type), with at most 16 parameters. Refused when compiling: an alias
+  `Dict`, a closure's type), of any number of parameters (as many as a Wasm function may
+  have). Refused when compiling: an alias
   that may erase or normalize parameters away (`NTuple{0,T}` is `Tuple{}` for every `T`),
   `Type`, a partial application (a `UnionAll` made at run time), a wrapper not known at
   compile time, and a parameter of a tuple type inference says is a `Vararg` (it changes the
   number of parameters; a last one it cannot rule out is an error at run time that says it
-  is not supported). `new(T, xs...)` calls `jl_new_<n>`, which goes by the type id of `T` to
+  is not supported). Splatted parameters (`Tuple{v...}`, `_apply_iterate` into `apply_type`) are
+  as many as there are at run time: the helper of that number, one for each the module has types
+  of; of fewer than `W` has variables, an error that says a partial application is not
+  supported. `new(T, xs...)` calls `jl_new_<n>`, which goes by the type id of `T` to
   `Runtime.new_as` compiled for each concrete type of the module some `new` site's `T` may be
   by inference, `Type{<:X}` (`T` of type `DataType` or `Type`, which would be every type, is
   not supported; nor are more than 16 fields): it checks the fields (`TypeError(:new, ...)`,

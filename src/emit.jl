@@ -1209,6 +1209,8 @@ function emit_call!(fc::FnCtx, ex::Expr, @nospecialize(typ))
     args = Any[any(g -> fv === g, GLOBAL_BUILTINS) ? builtin_operand(fc, a) : operand(fc, a) for a in ex.args[2:end]]
     if fv isa Core.IntrinsicFunction
         return emit_intrinsic!(fc, fv, args, typ)
+    elseif fv === Core._apply_iterate && isconstant(args[2]) && constant_value(args[2]) === Core.apply_type
+        return emit_splat_apply_type!(fc, ex.args[4:end], CGVal[a for a in args[3:end]], typ)
     elseif fv isa Core.Builtin
         return emit_builtin!(fc, fv, args, typ)
     elseif typ === Union{}

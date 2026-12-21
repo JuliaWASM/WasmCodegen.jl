@@ -575,6 +575,17 @@ the number of parameters (`Tuple{Int, Vararg{Int,2}}` is `Tuple{Int,Int,Int}`): 
     error(msg)
 end
 
+"""
+The error of `Core.apply_type(W, ps...)` of fewer parameters than `W` has variables, their
+number known only at run time (`emit_splat_apply_type!`): natively a `UnionAll`, not supported.
+"""
+@noinline function throw_apply_type_partial()
+    msg = string("WasmCodegen: Core.apply_type of fewer parameters than the type has variables, ",
+                 "their number known only at run time, is not supported (it makes a UnionAll)")
+    Core.println(Core.stderr, msg)
+    error(msg)
+end
+
 ## the errors of `Core.apply_type` of parameters known only at run time (`jl_f_apply_type`,
 ## `jl_apply_type`, `check_datatype_parameters`): checked where the parameters are not those of
 ## one of the module's instantiations, before the closed world's error (see `reflection.jl`)
@@ -618,24 +629,24 @@ within_typevar(@nospecialize(p), @nospecialize(lb), @nospecialize(ub)) =
     $(Expr(:new, TypeError, :func, :context, :(Base.inferencebarrier(expected)), :got))
 
 # the checks of `jl_f_apply_type(W, ps...)`: that each parameter may be one, in order
-function apply_type_valid_body(@nospecialize(W), ps)
-    body = Expr(:block)
+function apply_type_valid(ps::Tuple, tuple::Bool)
     n = length(ps)
-    for (i, p) in enumerate(ps)
-        if W === Tuple
-            push!(body.args, :(if $p isa Core.TypeofVararg
-                                   $(i == n ? :(throw_apply_type_vararg()) : :(throw(TypeError(:Tuple, "non-final parameter", Type, $p))))
-                               elseif !valid_type_param($p)
-                                   throw(TypeError(:Tuple, "parameter", Type, $p))
-                               end))
-        else
-            push!(body.args, :(valid_type_param($p) ||
-                               throw(TypeError(:Type, "parameter", $p isa Number ? Int : Type, $p))))
+    for i in 1:n
+        p = ps[i]
+        if tuple && p isa Core.TypeofVararg
+            i == n && throw_apply_type_vararg()
+            throw(TypeError(:Tuple, "non-final parameter", Type, p))
+        elseif !valid_type_param(p)
+            tuple && throw(TypeError(:Tuple, "parameter", Type, p))
+            throw(TypeError(:Type, "parameter", p isa Number ? Int : Type, p))
         end
     end
-    push!(body.args, :(return nothing))
-    return body
+    return nothing
 end
+apply_type_nobottom(ps::Tuple) =
+    for i in 1:length(ps)
+        ps[i] === Union{} && error("Tuple field type cannot be Union{}")
+    end
 
 """
     apply_type_bounds(W, n) -> Vector{Tuple{Int,Symbol,TypeVar}}
@@ -686,60 +697,36 @@ end
 # of `Tuple`, then `inst_datatype_inner`'s of a `Union{}` element; of more parameters than `W`
 # has variables, `jl_apply_type`'s error once past them (no bound of theirs is checked natively:
 # a wrapper's are left to `check_datatype_parameters`, which is not reached)
-function apply_type_check_body(@nospecialize(W), ps)
-    body = apply_type_valid_body(W, ps)
-    pop!(body.args)
-    if W === Tuple
-        for p in ps
-            push!(body.args, :($p === Union{} && error("Tuple field type cannot be Union{}")))
-        end
-        push!(body.args, :(return nothing))
-        return body
-    end
+function apply_type_check_body(@nospecialize(W))
+    W === Tuple && return :(apply_type_valid(ps, true); apply_type_nobottom(ps); return nothing)
+    body = :(apply_type_valid(ps, false); n = length(ps))
     U = Base.unwrap_unionall(W)
     vars = TypeVar[]
     w = W
     while w isa UnionAll
         push!(vars, w.var); w = w.body
     end
-    if length(ps) > length(vars)
-        # (natively the loop of `jl_apply_type`: each variable's bound as it instantiates)
-        for (i, f, v) in apply_type_bounds(W, length(vars))
-            v === vars[i] || continue
-            p = ps[i]
-            push!(body.args, :(within_typevar($p, $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
-                               throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), $p))))
-        end
-        push!(body.args, :(error($(string("too many parameters for type ", U isa DataType ? String(U.name.name) : "")))))
-        return body
-    end
-    for (i, f, v) in apply_type_bounds(W, length(ps))
-        p = ps[i]
-        push!(body.args, :(within_typevar($p, $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
-                           throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), $p))))
-    end
-    push!(body.args, :(return nothing))
+    k = length(vars)
+    bound(i, f, v) = :(n < $i || within_typevar(ps[$i], $(QuoteNode(v.lb)), $(QuoteNode(v.ub))) ||
+                       throw(type_error_rt($(QuoteNode(f)), $(String(v.name)), $(QuoteNode(v)), ps[$i])))
+    bounds = apply_type_bounds(W, k)
+    # (natively the loop of `jl_apply_type`: each variable's bound as it instantiates)
+    many = Expr(:block, (bound(i, f, v) for (i, f, v) in bounds if v === vars[i])...,
+                :(error($(string("too many parameters for type ", U isa DataType ? String(U.name.name) : "")))))
+    push!(body.args, :(n > $k && $many), (bound(i, f, v) for (i, f, v) in bounds)...,
+          :(n < $k && throw_apply_type_partial()), :(return nothing))
     return body
 end
 
-"The most parameters `Core.apply_type` of parameters known only at run time is compiled for."
-const MAX_APPLY_PARAMS = 16
-
 """
-    apply_type_check(Val(W), ps...)
+    apply_type_check(Val(W), ps)
 
-The errors of `Core.apply_type(W, ps...)` natively: of parameters that may not be ones, and
-outside the bounds of `W`'s variables (`apply_type_bounds`); else `nothing`. Compiled for each
-`W` the module applies at run time (`emit_apply_type!`), and called where the parameters are
-not those of one of the module's instantiations, before the closed world's error.
+The errors of `Core.apply_type(W, ps...)` natively, of the parameters `ps`: of ones that may not be parameters, and outside the bounds of `W`'s
+variables (`apply_type_bounds`); else `nothing`. Compiled for each `W` the module applies at run
+time (`emit_apply_type!`), and called where the parameters are not those of one of the module's
+instantiations, before the closed world's error.
 """
-function apply_type_check end
-for n in 0:MAX_APPLY_PARAMS
-    ps = Tuple(Symbol(:p, i) for i in 1:n)
-    @eval @generated function apply_type_check(::Val{W}, $(ps...)) where {W}
-        return apply_type_check_body(W, $ps)
-    end
-end
+@generated apply_type_check(::Val{W}, ps::Tuple) where {W} = apply_type_check_body(W)
 
 # the number of fields of every value of the tuple type `T`; nothing where it is not one
 # number (`fieldcount` has none for a `Vararg` of a known length that a UnionAll keeps,
@@ -811,4 +798,58 @@ function type_sizeof(@nospecialize(T))
     r = (map_type_value(type_size, T)::TypeField).v
     r isa Int && return r
     throw(ErrorException(r::String))
+end
+
+## splatting (`Core._apply_iterate`) of containers whose elements the builtin reads itself
+
+"""
+The containers whose elements `jl_f__apply_iterate` reads itself; those of any other one it
+gets by calls of `iterate`, which dispatch.
+"""
+const SplatContainer = Union{Core.SimpleVector,GenericMemory,Array,Tuple,NamedTuple}
+
+"""
+    splat_args(x) -> Memory{Any}
+
+The elements of `x` (new, not shared), as `jl_f__apply_iterate` takes them: one never stored is
+an UndefRefError.
+"""
+@noinline function splat_args(x::Union{Core.SimpleVector,GenericMemory,Array})
+    n = length(x)
+    m = Memory{Any}(undef, n)
+    for i in 1:n
+        m[i] = x[i]
+    end
+    return m
+end
+@noinline function splat_args(x::Union{Tuple,NamedTuple})
+    n = nfields(x)
+    m = Memory{Any}(undef, n)
+    for i in 1:n
+        m[i] = getfield(x, i)
+    end
+    return m
+end
+"The elements of `m` but the first (new)."
+@noinline function splat_args_rest(m::Memory{Any})
+    n = length(m) - 1
+    r = Memory{Any}(undef, n)
+    for i in 1:n
+        r[i] = m[i+1]
+    end
+    return r
+end
+"`splat_args` of `x`, an `S`: the case of `S` for an `x` whose type is not concrete (as `getfield_as`)."
+splat_args_as(@nospecialize(x), ::Val{S}) where {S} = Base.inferencebarrier(splat_args(x::S))
+
+@noinline function splat_args_concat(a::Memory{Any}, b::Memory{Any})
+    n = length(a)
+    m = Memory{Any}(undef, n + length(b))
+    for i in 1:n
+        m[i] = a[i]
+    end
+    for i in 1:length(b)
+        m[n+i] = b[i]
+    end
+    return m
 end
