@@ -58,7 +58,7 @@ tuple_at(i::Int) = digest((0, TUPLES[i]...))
 # several, with elements between them: in their order
 several(i::Int, j::Int) = digest((7, VECTORS[i]..., "mid", ARRAYS[j]..., FEW[2]...))
 @noinline two(a::Vector{Int}, b::Vector{Int}) = (a..., b...)
-two_vectors(n::Int) = (t = two(collect(1:n), collect(1:2n)); (length(t), sum(t)))
+two_vectors(n::Int) = digest(two(collect(1:n), collect(1:2n)))
 # (of the first undefined one, no element of a later one read)
 two_undef(n::Int) = (a = Vector{Any}(undef, n); caught(() -> (1, a..., ARRAYS[1]...)))
 # its type: the concrete one of the elements, as natively
