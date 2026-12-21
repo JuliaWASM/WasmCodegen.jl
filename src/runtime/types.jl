@@ -812,3 +812,82 @@ function type_sizeof(@nospecialize(T))
     r isa Int && return r
     throw(ErrorException(r::String))
 end
+
+## `fieldtype` of a type known only at run time
+
+"""
+What `fieldtype(T, f)` gives of a type `T`, for every field `f`: of the indices 1, 2, …
+(`indexed`), of those past them (`beyond`: a last `Vararg`'s type) and below 1 (`below`), of
+the names it has fields of (`names`, `named`) and of any other name (`unnamed`). Each is the
+field's type (a type or a `TypeVar`), or the exception it throws.
+"""
+mutable struct FieldTypes   # (mutable: an object of the image; never mutated)
+    indexed::Core.SimpleVector
+    beyond::Any
+    below::Any
+    names::Core.SimpleVector
+    named::Core.SimpleVector
+    unnamed::Any
+end
+"The `FieldTypes` of a type no `fieldtype` of the module is asked of, by inference."
+const NO_FIELD_TYPES = FieldTypes(Core.svec(), nothing, nothing, Core.svec(), Core.svec(), nothing)
+
+"For `map_type_value`: the `FieldTypes` of `T`, computed by the builtin itself."
+function field_types(@nospecialize(T))
+    (T isa Type && T !== Union{}) || return NO_FIELD_TYPES   # (`type_fieldtype`'s error)
+    ft(@nospecialize(f)) = try
+        fieldtype(T, f)
+    catch err
+        err
+    end
+    names = Symbol[]
+    n = declared_fields!(names, T)
+    return FieldTypes(Core.svec(Any[ft(i) for i in 1:n]...), ft(n + 1), ft(0),
+                      Core.svec(names...), Core.svec(Any[ft(s) for s in names]...), ft(unused_name(names)))
+end
+# the number of fields the types `T` is made of declare, at most (a `Vararg` one), and their names
+function declared_fields!(names::Vector{Symbol}, @nospecialize(T))
+    T isa TypeVar && return declared_fields!(names, T.ub)
+    T isa UnionAll && return declared_fields!(names, T.body)
+    T isa Union && return max(declared_fields!(names, T.a), declared_fields!(names, T.b))
+    T isa DataType || return 0
+    if T.name === NamedTuple.body.body.name
+        ns = T.parameters[1]
+        ns isa Tuple && union!(names, ns)
+        return max(ns isa Tuple ? length(ns) : 0, declared_fields!(names, T.parameters[2]))
+    end
+    T.name === Tuple.name && return length(T.parameters)
+    union!(names, Symbol[s for s in T.name.names if s isa Symbol])
+    return length(T.name.names)
+end
+function unused_name(names::Vector{Symbol})
+    s = :_
+    while s in names
+        s = Symbol(s, :_)
+    end
+    return s
+end
+
+"""
+`fieldtype(T, f)` of a type (or a field) known only at run time, with the errors of the C
+runtime (`get_fieldtype`): from a table over the module's types (`field_types`).
+"""
+function type_fieldtype(@nospecialize(T), @nospecialize(f))
+    (T isa Type && T !== Union{}) || throw(TypeError(:fieldtype, "", DataType, T))
+    t = map_type_value(field_types, T)::FieldTypes
+    if f isa Int
+        r = f < 1 ? t.below : f <= length(t.indexed) ? t.indexed[f] : t.beyond
+    elseif f isa Symbol
+        r = t.unnamed
+        for k in 1:length(t.names)
+            t.names[k] === f && (r = t.named[k]; break)
+        end
+    else
+        throw(TypeError(:fieldtype, "", Symbol, f))
+    end
+    r isa Exception || return r
+    # (the error of the field asked for: the table's is of one of the same kind)
+    r isa BoundsError && throw(BoundsError(r.a, f))
+    r isa FieldError && f isa Symbol && throw(FieldError(r.type, f))
+    throw(r)
+end

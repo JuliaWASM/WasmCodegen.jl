@@ -588,7 +588,12 @@ native code does.
   `progress` the sizes are reported per wrapper and number of parameters and per number of
   fields, and above 512 rows a warning says so. (They keep dictionaries of their own, as
   `by_type` does, sharing `getfield_any`'s promotion of cases: the source of the type id, the
-  result and the arity differ.) A field constructors may leave out is undefined natively
+  result and the arity differ.) `fieldtype(T, f)` of a type or a field known only at run time
+  (`Runtime.type_fieldtype`) is a function of types too: a table of what the builtin gives,
+  natively, of each field of a type (its type, or the error it throws), by index and by name.
+  Only of the types some site's `T` may be by inference: the field types become the module's
+  types, so a `T` inferred as `Type` or `Any` adds those of every type of the module, and of
+  these in turn. A field constructors may leave out is undefined natively
   where its pointer, or an inline value's first pointer, is null: `isdefined` and reading it
   test that reference leaf. Printing a type (juliac's `show`,
   which reflects on it) is a foldable function returning its name as a Symbol, so that
