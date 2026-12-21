@@ -236,15 +236,17 @@ getfield_by_type(@nospecialize(T)) =
 """
     get_field_any!(fc, x, f, typ) -> CGVal
 
-The field `f` (a constant name or index) of the value `x`, whose type is not concrete
-(`getfield_by_type`), of the inferred type `typ`: the module's case for the type of `x` at run
-time (`getfield_any_func!`), as natively the `getfield` builtin, with its errors.
+The field `f` (a constant name or index, or one known only at run time, a `CGVal` of type
+`Symbol` or `Int`) of the value `x`, whose type is not concrete (`getfield_by_type`), of the
+inferred type `typ`: the module's case for the type of `x` at run time (`getfield_any_func!`),
+as natively the `getfield` builtin, with its errors.
 """
 function get_field_any!(fc::FnCtx, x::CGVal, @nospecialize(f), @nospecialize(typ))
     # (natively another index is a TypeError: `getfield` takes an `Int` or a `Symbol`)
-    (f isa Symbol || f isa Int) || unsupported("a field index of type ", typeof(f))
-    h = getfield_any_func!(fc.cgm, x.typ, f)
+    (f isa Symbol || f isa Int || f isa CGVal) || unsupported("a field index of type ", typeof(f))
+    h = getfield_any_func!(fc.cgm, x.typ, f isa CGVal ? f.typ : f)
     push_val!(fc, convert_repr(fc, x, Any))
+    f isa CGVal && push_val!(fc, f)
     call!(fc.b, h)
     v = pop_val!(fc, Any)
     typ === Union{} && (unreachable!(fc.b); return bottom())
@@ -828,7 +830,8 @@ end
 
 The field of `x` at the run-time index or name `i` (1-based; out of bounds a BoundsError, no
 field's name a FieldError, neither an Int nor a Symbol the TypeError of the builtin): an element of the array of a large tuple; for an inline
-tuple of one element type, an element of a temporary array of its elements; otherwise a
+tuple of one element type, an element of a temporary array of its elements; of a value whose
+type is not concrete, the field its type at run time has (`get_field_any!`); otherwise a
 chain of tests of the index (of a tuple of a known number of fields, found by its type at
 run time, `getfield_by_type`: each that field so).
 """
@@ -860,6 +863,12 @@ function get_field_dynamic(fc::FnCtx, x::CGVal, i::CGVal, @nospecialize(typ))
         res = new_val!(fc, typ)
         for_field_at!(k -> assign!(fc, res, get_field_any!(fc, x, k, typ)), fc, idx, nby)
         return res
+    end
+    if getfield_by_type(T) || (T <: Tuple && !isconcretetype(T) && i.typ === Symbol)
+        # (a module's fields are its globals, which are not found by a name at run time)
+        typeintersect(T, Module) === Union{} ||
+            unsupported("getfield of a value of type ", T, ", which may be a module, at a field not known at compile time")
+        return get_field_any!(fc, x, i, typ)
     end
     (T isa DataType && (isconcretetype(T) || (l.kind === Inline && is_inline_tuple(T))) && l.elements === nothing) ||
         unsupported("a field of ", T, " at an index not known at compile time")

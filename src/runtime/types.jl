@@ -170,6 +170,15 @@ getfield_as(@nospecialize(x), ::Val{S}, ::Val{f}) where {S,f} = Base.inferenceba
 getfield_as(@nospecialize(x), ::Val{Tuple}, ::Val{f}) where {f} =
     f isa Symbol ? throw(FieldError(Tuple, f)) : Base.inferencebarrier(getfield(x::Tuple, f))
 
+"""
+    getfield_at(x, i, Val(S))
+
+`getfield_as` of a name or index `i` known only at run time.
+"""
+getfield_at(@nospecialize(x), i::Union{Symbol,Int}, ::Val{S}) where {S} = Base.inferencebarrier(getfield(x::S, i))
+getfield_at(@nospecialize(x), i::Union{Symbol,Int}, ::Val{Tuple}) =
+    i isa Symbol ? throw(FieldError(Tuple, i)) : Base.inferencebarrier(getfield(x::Tuple, i))
+
 "The type a value shown in a context of `typeinfo` `T` is printed as (`nonnothing_nonmissing_typeinfo`)."
 nonnothing_nonmissing(@nospecialize(T)) = T isa Type ? Base.nonmissingtype(Base.nonnothingtype(T)) : Any
 

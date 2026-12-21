@@ -528,7 +528,9 @@ native code does.
   abstract type, a `Union`, a `UnionAll`), which natively the builtin finds by the value's
   type: of each concrete type of the module whose objects may be of that type, `getfield` of
   that type (with the native `FieldError`, `BoundsError` and `UndefRefError`), chosen by the
-  value's type id. A case that cannot be compiled is an error of the program there, but for a
+  value's type id. Of a name or index known only at run time too, the field then found in the
+  case; but not of a value that may be a module, whose globals are not found by a name at run
+  time (unsupported). A case that cannot be compiled is an error of the program there, but for a
   value of type `Any`, those of the runtime's own objects (types, modules, methods), which
   trap (natively the field, or a module's global). The conversions of tuples of unknown length to and from
   objects (section 4) are helpers of the same kind: per concrete tuple type of the
