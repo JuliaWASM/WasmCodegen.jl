@@ -788,3 +788,48 @@ function type_sizeof(@nospecialize(T))
     r isa Int && return r
     throw(ErrorException(r::String))
 end
+
+## splatting (`Core._apply_iterate`) of containers whose elements the builtin reads itself
+
+"""
+The containers whose elements `jl_f__apply_iterate` reads itself; those of any other one it
+gets by calls of `iterate`, which dispatch.
+"""
+const SplatContainer = Union{Core.SimpleVector,GenericMemory,Array,Tuple,NamedTuple}
+
+"""
+    splat_args(x) -> Memory{Any}
+
+The elements of `x` (new, not shared), as `jl_f__apply_iterate` takes them: one never stored is
+an UndefRefError.
+"""
+@noinline function splat_args(x::Union{Core.SimpleVector,GenericMemory,Array})
+    n = length(x)
+    m = Memory{Any}(undef, n)
+    for i in 1:n
+        m[i] = x[i]
+    end
+    return m
+end
+@noinline function splat_args(x::Union{Tuple,NamedTuple})
+    n = nfields(x)
+    m = Memory{Any}(undef, n)
+    for i in 1:n
+        m[i] = getfield(x, i)
+    end
+    return m
+end
+"`splat_args` of `x`, an `S`: the case of `S` for an `x` whose type is not concrete (as `getfield_as`)."
+splat_args_as(@nospecialize(x), ::Val{S}) where {S} = Base.inferencebarrier(splat_args(x::S))
+
+@noinline function splat_args_concat(a::Memory{Any}, b::Memory{Any})
+    n = length(a)
+    m = Memory{Any}(undef, n + length(b))
+    for i in 1:n
+        m[i] = a[i]
+    end
+    for i in 1:length(b)
+        m[n+i] = b[i]
+    end
+    return m
+end
