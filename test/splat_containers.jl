@@ -89,7 +89,7 @@ end
 function which_tuple(@nospecialize(T))
     return T === Tuple{} ? 1 : T === Tuple{Int} ? 2 : T === Tuple{Int,String} ? 3 : T === Tuple{Int,String,Int} ? 4 :
            T === Tuple{Float64,Float64,Float64,Float64} ? 5 : T === Tuple{3,Int} ? 6 :
-           T === NTuple{20,Int} ? 7 : 0
+           T === NTuple{20,Int} ? 7 : T === Tuple{Int,Int,Int} ? 8 : 0
 end
 tuple_of(a::Int, b::Int, n::Int) = @applied(which_tuple(Tuple{params(a, b, n)...}))
 tuple_after(a::Int, b::Int, n::Int) = @applied(which_tuple(Tuple{Int,params(a, b, n)...}))
